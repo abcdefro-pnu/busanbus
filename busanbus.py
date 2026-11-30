@@ -4,6 +4,7 @@ import io
 import json
 import math
 import re
+import time
 import xml.etree.ElementTree as ET
 from typing import Any
 from urllib.parse import quote
@@ -254,6 +255,149 @@ def line_sort_key(lineno: str) -> list[Any]:
     return [int(token) if token.isdigit() else token for token in re.split(r"(\d+)", lineno)]
 
 
+ROUTE_SUFFIXES = ("번", "버스", "번버스")
+ROUTE_TYPO_PATTERN = re.compile(r"^(?P<core>[가-힣]{0,3}\d+(?:-\d+)?)\s*(?P<suffix>[가-힣]{1,3})$")
+
+
+def normalize_route_query(query: str) -> str:
+    compact = re.sub(r"\s+", "", query)
+    return re.sub(r"(번버스|번|버스)$", "", compact)
+
+
+def to_jamo(text: str) -> list[int]:
+    jamo: list[int] = []
+    for char in text:
+        code = ord(char) - 0xAC00
+        if 0 <= code < 11172:
+            jamo.extend((code // 588, 100 + (code % 588) // 28, 200 + code % 28))
+        else:
+            jamo.append(1000 + ord(char))
+    return jamo
+
+
+def edit_distance(first: list[int], second: list[int]) -> int:
+    previous = list(range(len(second) + 1))
+    for i, left in enumerate(first, start=1):
+        current = [i]
+        for j, right in enumerate(second, start=1):
+            current.append(min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (left != right)))
+        previous = current
+    return previous[-1]
+
+
+def suggest_route_query(query: str) -> str | None:
+    match = ROUTE_TYPO_PATTERN.match(query.strip())
+    if not match or match["suffix"] in ROUTE_SUFFIXES:
+        return None
+    suffix_jamo = to_jamo(match["suffix"])
+    if any(edit_distance(suffix_jamo, to_jamo(valid)) <= 1 for valid in ROUTE_SUFFIXES):
+        return match["core"]
+    return None
+
+
+def apply_search_suggestion(text: str) -> None:
+    st.session_state.home_query = text
+
+
+STOP_INDEX_PAGE_SIZES = (1000, 100)
+STOP_INDEX_MAX_PAGES = 120
+STOP_INDEX_RETRY_SECONDS = 600
+MAX_STOP_SUGGESTIONS = 3
+
+
+def typo_tolerance(length: int) -> int:
+    if length <= 6:
+        return 1
+    return 2 if length <= 15 else 3
+
+
+def substring_distance(pattern: list[int], text: list[int]) -> int:
+    previous = list(range(len(pattern) + 1))
+    best = previous[-1]
+    for symbol in text:
+        current = [0]
+        for i, expected in enumerate(pattern, start=1):
+            current.append(min(previous[i] + 1, current[i - 1] + 1, previous[i - 1] + (expected != symbol)))
+        previous = current
+        best = min(best, previous[-1])
+        if best == 0:
+            break
+    return best
+
+
+def collect_stop_names(base_url: str, page_size: int) -> list[str]:
+    names: set[str] = set()
+    seen_ids: set[str] = set()
+    for page in range(1, STOP_INDEX_MAX_PAGES + 1):
+        try:
+            rows = call_bims_xml("busStopList", {"pageNo": page, "numOfRows": page_size}, base_url)
+        except Exception:
+            if page == 1:
+                raise
+            break
+        fresh = [row for row in rows if row.get("bstopid") and row["bstopid"] not in seen_ids]
+        if not fresh:
+            break
+        for row in fresh:
+            seen_ids.add(row["bstopid"])
+            names.add(row.get("bstopnm", "").strip())
+    names.discard("")
+    return sorted(names)
+
+
+def load_all_stop_names(base_url: str) -> list[str]:
+    last_error: Exception | None = None
+    for page_size in STOP_INDEX_PAGE_SIZES:
+        try:
+            return collect_stop_names(base_url, page_size)
+        except Exception as exc:
+            last_error = exc
+    raise last_error if last_error else RuntimeError("정류소 목록을 불러오지 못했습니다.")
+
+
+@st.cache_resource(show_spinner=False)
+def index_failure_log() -> dict[str, float]:
+    return {"last_failure": 0.0}
+
+
+@st.cache_resource(ttl=86400, show_spinner="정류장 이름 목록을 불러오는 중입니다.")
+def build_stop_name_index(live: bool, base_url: str) -> list[tuple[str, list[int]]]:
+    if live and get_api_key():
+        names = load_all_stop_names(base_url)
+    else:
+        names = sorted({stop["bstopnm"] for stop in SAMPLE_STOPS})
+    return [(name, to_jamo(re.sub(r"\s+", "", name).lower())) for name in names]
+
+
+def get_stop_name_index(live: bool, base_url: str) -> list[tuple[str, list[int]]]:
+    failure_log = index_failure_log()
+    if time.time() - failure_log["last_failure"] < STOP_INDEX_RETRY_SECONDS:
+        return []
+    try:
+        return build_stop_name_index(live, base_url)
+    except Exception:
+        failure_log["last_failure"] = time.time()
+        return []
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def suggest_stop_names(query: str, live: bool, base_url: str) -> list[str]:
+    compact = re.sub(r"\s+", "", query).lower()
+    if len(compact) < 2 or compact.isdigit():
+        return []
+    pattern = to_jamo(compact)
+    tolerance = typo_tolerance(len(pattern))
+    candidates: list[tuple[int, int, str]] = []
+    for name, jamo in get_stop_name_index(live, base_url):
+        if len(jamo) + tolerance < len(pattern):
+            continue
+        distance = substring_distance(pattern, jamo)
+        if distance <= tolerance:
+            candidates.append((distance, abs(len(jamo) - len(pattern)), name))
+    candidates.sort()
+    return [name for _, _, name in candidates[:MAX_STOP_SUGGESTIONS]]
+
+
 def eta_sort_key(minute: str) -> tuple[int, int]:
     value = (minute or "").strip()
     return (0, int(value)) if value.isdigit() else (1, 9999)
@@ -442,6 +586,17 @@ def inject_css() -> None:
         [class*="st-key-del_"] button:hover {
             background: rgba(239, 68, 68, 0.12) !important;
             border-color: #ef4444 !important;
+        }
+        [class*="st-key-suggest_"] button {
+            border: none !important;
+            background: transparent !important;
+            padding: 0 !important;
+            min-height: auto !important;
+        }
+        [class*="st-key-suggest_"] button p {
+            font-size: 0.8rem !important;
+            color: #9ca3af !important;
+            text-decoration: underline !important;
         }
         </style>
         """,
@@ -837,6 +992,34 @@ def render_route_results(routes: list[Record]) -> None:
         )
 
 
+def render_search_suggestions(
+    query: str,
+    stops: list[Record],
+    routes: list[Record],
+    live: bool,
+    base_url: str,
+) -> None:
+    route_suggestion = suggest_route_query(query)
+    if route_suggestion:
+        st.button(
+            f"혹시 {route_suggestion}번 버스를 검색하셨나요?",
+            key="suggest_route",
+            on_click=apply_search_suggestion,
+            args=(f"{route_suggestion}번",),
+        )
+        return
+
+    if stops or routes or not query.strip():
+        return
+    for position, name in enumerate(suggest_stop_names(query, live, base_url)):
+        st.button(
+            f"혹시 {name} 정류장을 검색하셨나요?",
+            key=f"suggest_stop_{position}",
+            on_click=apply_search_suggestion,
+            args=(name,),
+        )
+
+
 def render_home(live: bool, base_url: str) -> None:
     st.title("부산 버스정보시스템 (Busan BIMS)")
     st.caption("공공데이터 오픈API 활용가이드 v2.0 기준 — 검색·즐겨찾기 홈 화면")
@@ -852,9 +1035,14 @@ def render_home(live: bool, base_url: str) -> None:
         render_favorite_route_buttons()
 
     st.divider()
-    query = st.text_input("정류장명, ARS 번호, 또는 버스번호 검색", placeholder="예: 부산시청, 13708, 179, 1010")
+    query = st.text_input(
+        "정류장명, ARS 번호, 또는 버스번호 검색",
+        key="home_query",
+        placeholder="예: 부산시청, 13708, 179, 1010",
+    )
     stops = fetch_stops(query, live, base_url)
-    routes = fetch_routes(query, live, base_url)
+    routes = fetch_routes(normalize_route_query(query), live, base_url)
+    render_search_suggestions(query, stops, routes, live, base_url)
 
     col_stop_results, col_route_results = st.columns(2)
     with col_stop_results:
