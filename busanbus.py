@@ -759,6 +759,14 @@ def render_stop_arrivals(stop: Record, live: bool, base_url: str, hidden: set[st
         render_arrival_lines(arrivals)
 
 
+def has_visible_arrivals(stop: Record, live: bool, base_url: str) -> bool:
+    arrivals = get_stop_arrivals(stop, live, base_url)
+    if not arrivals:
+        return True
+    hidden = hidden_lines_for(stop)
+    return any(str(row.get("lineno", "")).strip() not in hidden for row in arrivals)
+
+
 def hidden_lines_for(stop: Record) -> set[str]:
     return set(st.session_state.hidden_lines.get(str(stop["bstopid"]), []))
 
@@ -1050,7 +1058,7 @@ def render_favorite_stop_boxes(live: bool, base_url: str) -> None:
         render_empty_state("즐겨찾기한 정류장이 없습니다.")
         return
     for stop in list(stops):
-        with st.container(border=True):
+        with st.container(border=has_visible_arrivals(stop, live, base_url)):
             with st.container(key=f"favrow_s_{stop['bstopid']}"):
                 col_open, col_menu, col_delete = st.columns([5, 1, 1])
                 col_open.button(
