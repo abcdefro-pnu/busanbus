@@ -171,6 +171,9 @@ def init_state() -> None:
         "fav_stops": [],
         "fav_routes": [],
         "fav_collapsed": set(),
+        "collapsed_loaded": False,
+        "collapsed_dirty": False,
+        "collapsed_save_count": 0,
         "hidden_lines": {},
         "hidden_loaded": False,
         "hidden_dirty": False,
@@ -673,10 +676,15 @@ def inject_css() -> None:
             padding: 0 !important;
             box-sizing: border-box !important;
         }
+        [class*="st-key-favpage_"] {
+            max-width: 48rem;
+            margin-left: auto !important;
+            margin-right: auto !important;
+        }
         [class*="st-key-favpage_"] [data-testid="stHorizontalBlock"] {
             flex-wrap: nowrap !important;
             align-items: center !important;
-            gap: clamp(1rem, 4vw, 4rem) !important;
+            gap: 1.5rem !important;
         }
         [class*="st-key-favpage_"] [data-testid="stColumn"]:first-child {
             flex: 1 1 0 !important;
@@ -1421,6 +1429,7 @@ def render_home(live: bool, base_url: str) -> None:
 def toggle_favorite_collapse(bstopid: str) -> None:
     collapsed: set[str] = st.session_state.fav_collapsed
     collapsed.symmetric_difference_update({bstopid})
+    st.session_state.collapsed_dirty = True
 
 
 def render_favorites(live: bool, base_url: str) -> None:
@@ -1460,8 +1469,8 @@ def render_favorites(live: bool, base_url: str) -> None:
                     on_click=toggle_favorite,
                     args=(*STOP_FAVORITE, stop),
                 )
-            if not is_collapsed:
-                render_stop_arrivals(stop, live, base_url)
+                if not is_collapsed:
+                    render_stop_arrivals(stop, live, base_url)
 
 
 def render_stop_card(item: Record, stop: Record, index: int) -> None:
@@ -1667,6 +1676,7 @@ PAGE_RENDERERS = {
 
 
 HIDDEN_LINES_STORAGE_KEY = "busanbus_hidden_lines_v1"
+COLLAPSED_STORAGE_KEY = "busanbus_collapsed_v1"
 
 
 def decode_stored_json(raw: Any) -> Any:
@@ -1731,6 +1741,18 @@ def refresh_payload() -> str:
     )
 
 
+def collapsed_payload() -> str:
+    return json.dumps(sorted(st.session_state.fav_collapsed), ensure_ascii=False)
+
+
+def apply_stored_collapsed(raw: Any) -> bool:
+    data = decode_stored_json(raw)
+    if not isinstance(data, list):
+        return False
+    st.session_state.fav_collapsed = {str(item) for item in data}
+    return True
+
+
 def hidden_payload() -> str:
     return json.dumps(st.session_state.hidden_lines, ensure_ascii=False)
 
@@ -1787,6 +1809,7 @@ def sync_browser_storage() -> None:
         sync_storage_item(storage, "fav", FAVORITES_STORAGE_KEY, favorites_payload, apply_stored_favorites),
         sync_storage_item(storage, "refresh", REFRESH_STORAGE_KEY, refresh_payload, apply_stored_refresh),
         sync_storage_item(storage, "hidden", HIDDEN_LINES_STORAGE_KEY, hidden_payload, apply_stored_hidden),
+        sync_storage_item(storage, "collapsed", COLLAPSED_STORAGE_KEY, collapsed_payload, apply_stored_collapsed),
     ]
     if any(changed):
         st.rerun()
