@@ -617,6 +617,145 @@ def get_stop_lines_map(stops: list[Record], live: bool, base_url: str) -> dict[s
     return result
 
 
+ROUTE_SEQUENCE_TTL_SECONDS = 86400
+ROUTE_SEQUENCE_FAILURE_SECONDS = 300
+ROUTE_SEQUENCE_MAX_WORKERS = 8
+TERMINAL_LABEL = "종점"
+
+
+@st.cache_resource(show_spinner=False)
+def route_sequence_store() -> dict[str, tuple[float, list[Record], bool]]:
+    return {}
+
+
+def request_route_sequence(lineid: str, live: bool, base_url: str, api_key: str) -> list[Record]:
+    if live and api_key:
+        rows: list[dict[str, str]] = []
+        last_error: Exception | None = None
+        for operation in ("busInfoByRouteId", "busInfoByRouteld"):
+            try:
+                rows = call_bims_xml(operation, {"lineid": lineid}, base_url)
+                last_error = None
+                break
+            except Exception as exc:
+                last_error = exc
+        if last_error is not None:
+            raise last_error
+    else:
+        rows = [
+            {key: str(value) for key, value in row.items()}
+            for row in SAMPLE_LINE_STATIONS_AND_BUSES.get(str(lineid), [])
+        ]
+    sequence: list[Record] = []
+    for row in rows:
+        index = pd.to_numeric(row.get("bstopidx"), errors="coerce")
+        sequence.append({
+            "bstopidx": int(index) if pd.notna(index) else -1,
+            "bstopnm": str(row.get("bstopnm", "")).strip(),
+            "arsno": str(row.get("arsno", "")).strip(),
+            "bstopid": str(row.get("bstopid") or row.get("nodeid") or "").strip(),
+        })
+    sequence = [row for row in sequence if row["bstopnm"]]
+    sequence.sort(key=lambda row: row["bstopidx"])
+    return sequence
+
+
+def get_route_sequences(lineids: list[str], live: bool, base_url: str) -> dict[str, list[Record]]:
+    store = route_sequence_store()
+    now = time.time()
+    result: dict[str, list[Record]] = {}
+    missing: list[str] = []
+    for lineid in lineids:
+        key = f"{live}|{base_url}|{lineid}"
+        entry = store.get(key)
+        if entry is not None:
+            ttl = ROUTE_SEQUENCE_TTL_SECONDS if entry[2] else ROUTE_SEQUENCE_FAILURE_SECONDS
+            if now - entry[0] < ttl:
+                result[lineid] = entry[1]
+                continue
+        if lineid not in missing:
+            missing.append(lineid)
+    if missing:
+        api_key = get_api_key() if live else ""
+
+        def worker(lineid: str) -> tuple[str, list[Record], bool]:
+            try:
+                return lineid, request_route_sequence(lineid, live, base_url, api_key), True
+            except Exception:
+                return lineid, [], False
+
+        workers = max(1, min(ROUTE_SEQUENCE_MAX_WORKERS, len(missing)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            fetched = list(pool.map(worker, missing))
+        for lineid, sequence, ok in fetched:
+            store[f"{live}|{base_url}|{lineid}"] = (time.time(), sequence, ok)
+            result[lineid] = sequence
+    return result
+
+
+def find_stop_positions(sequence: list[Record], stop: Record, bstopidx: Any) -> list[int]:
+    index = pd.to_numeric(bstopidx, errors="coerce")
+    if pd.notna(index):
+        positions = [i for i, row in enumerate(sequence) if row["bstopidx"] == int(index)]
+        if positions:
+            return positions
+    arsno = str(stop.get("arsno", "")).strip()
+    if arsno and arsno != "-":
+        positions = [i for i, row in enumerate(sequence) if row["arsno"] == arsno]
+        if positions:
+            return positions
+    stop_id = str(stop.get("bstopid", "")).strip()
+    if stop_id:
+        return [i for i, row in enumerate(sequence) if row["bstopid"] == stop_id]
+    return []
+
+
+def next_stop_name(sequence: list[Record], position: int) -> str | None:
+    current = sequence[position]
+    following = sequence[position + 1:]
+    is_loop = len(sequence) > 2 and position == len(sequence) - 1 and (
+        (current["bstopid"] and current["bstopid"] == sequence[0]["bstopid"])
+        or (current["arsno"] and current["arsno"] == sequence[0]["arsno"])
+    )
+    if is_loop:
+        following = sequence[1:]
+    for row in following:
+        if row["bstopnm"] != current["bstopnm"]:
+            return row["bstopnm"]
+    return None
+
+
+def direction_label(sequence: list[Record], stop: Record, bstopidx: Any) -> str:
+    labels: list[str] = []
+    for position in find_stop_positions(sequence, stop, bstopidx):
+        name = next_stop_name(sequence, position)
+        label = f"{name} 방면" if name else TERMINAL_LABEL
+        if label not in labels:
+            labels.append(label)
+    return " · ".join(labels)
+
+
+def build_direction_labels(stop: Record, arrivals: list[Record], live: bool, base_url: str) -> dict[str, str]:
+    lineids = sorted({str(row.get("lineid", "")).strip() for row in arrivals} - {""})
+    if not lineids:
+        return {}
+    try:
+        sequences = get_route_sequences(lineids, live, base_url)
+    except Exception:
+        return {}
+    labels: dict[str, str] = {}
+    for row in arrivals:
+        lineid = str(row.get("lineid", "")).strip()
+        lineno = str(row.get("lineno", "")).strip()
+        sequence = sequences.get(lineid)
+        if not sequence or not lineno:
+            continue
+        label = direction_label(sequence, stop, row.get("bstopidx"))
+        if label:
+            labels[lineno] = label
+    return labels
+
+
 @st.cache_data(ttl=20, show_spinner=False)
 def fetch_route_stations_and_buses(lineid: str, live: bool, base_url: str, nonce: int = 0) -> list[Record]:
     if live and get_api_key() and lineid:
@@ -753,11 +892,20 @@ ARRIVAL_GRID_STYLE = (
 )
 
 
-def render_arrival_lines(arrivals: list[Record]) -> None:
+def render_arrival_lines(arrivals: list[Record], directions: dict[str, str] | None = None) -> None:
     cells: list[str] = []
     for item in sorted(arrivals, key=lambda row: eta_sort_key(str(row.get("min1", "")))):
         parts = build_arrival_row(item)
-        cells.append(f'<div style="font-weight:700;white-space:nowrap;">{html.escape(parts[0])}</div>')
+        direction = (directions or {}).get(str(item.get("lineno", "")).strip(), "")
+        route_cell = f'<div style="font-weight:700;white-space:nowrap;">{html.escape(parts[0])}</div>'
+        if direction:
+            route_cell = (
+                '<div><div style="font-weight:700;white-space:nowrap;">'
+                f'{html.escape(parts[0])}</div>'
+                '<div style="font-size:0.75rem;color:#9ca3af;">'
+                f'{html.escape(direction)}</div></div>'
+            )
+        cells.append(route_cell)
         if len(parts) == 2:
             cells.append(f'<div style="grid-column:2 / -1;">{html.escape(parts[1])}</div>')
             continue
@@ -786,7 +934,7 @@ def render_stop_arrivals(stop: Record, live: bool, base_url: str, hidden: set[st
     if hidden:
         arrivals = [row for row in arrivals if str(row.get("lineno", "")).strip() not in hidden]
     if arrivals:
-        render_arrival_lines(arrivals)
+        render_arrival_lines(arrivals, build_direction_labels(stop, arrivals, live, base_url))
 
 
 def has_visible_arrivals(stop: Record, live: bool, base_url: str) -> bool:
@@ -1473,11 +1621,11 @@ def render_favorites(live: bool, base_url: str) -> None:
                     render_stop_arrivals(stop, live, base_url)
 
 
-def render_stop_card(item: Record, stop: Record, index: int) -> None:
+def render_stop_card(item: Record, stop: Record, index: int, direction: str = "") -> None:
     with st.container(border=True):
         col_line, col_front, col_rear, col_action = st.columns([2, 2.5, 2.5, 2])
         col_line.markdown(f"### {item.get('lineno', '-')}번")
-        col_line.caption(f"{item.get('bustype', '')} · 순번 {item.get('bstopidx', '-')}")
+        col_line.caption(f"{item.get('bustype', '')}" + (f" · {direction}" if direction else ""))
 
         front_type = "저상" if str(item.get("lowplate1", "")) == "1" else "일반"
         col_front.markdown("**앞차 도착정보**")
@@ -1537,8 +1685,9 @@ def render_stop(live: bool, base_url: str) -> None:
 
     ordered = sorted(arrivals, key=lambda row: eta_sort_key(str(row.get("min1", ""))))
     st.subheader(f"경유 노선 실시간 도착 정보 ({len(ordered)}개 노선)")
+    directions = build_direction_labels(stop, ordered, live, base_url)
     for index, item in enumerate(ordered):
-        render_stop_card(item, stop, index)
+        render_stop_card(item, stop, index, directions.get(str(item.get("lineno", "")).strip(), ""))
 
 
 def render_route_tables(df_all: pd.DataFrame, df_buses: pd.DataFrame) -> None:
