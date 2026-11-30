@@ -9,6 +9,7 @@ import pandas as pd
 import pydeck as pdk
 import requests
 import streamlit as st
+from streamlit_geolocation import streamlit_geolocation
 
 st.set_page_config(page_title="부산 버스정보시스템 (Busan BIMS v2.0)", layout="wide")
 
@@ -525,39 +526,6 @@ def _build_arrow_png_data_url(
     fill_rgba: tuple[int, int, int, int] = (239, 68, 68, 245),
     outline_rgba: tuple[int, int, int, int] = (255, 255, 255, 255),
 ) -> str:
-    """위쪽(북=0도)을 가리키는 64x64 투명 배경 화살표 PNG를 data URL로 생성"""
-    size = 64
-    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-
-    arrow_points = [(32, 6), (54, 54), (32, 42), (10, 54)]
-    draw.polygon(arrow_points, fill=fill_rgba, outline=outline_rgba)
-    draw.line(arrow_points + [arrow_points[0]], fill=outline_rgba, width=3, joint="curve")
-
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    encoded = base64.b64encode(buf.getvalue()).decode("ascii")
-    return f"data:image/png;base64,{encoded}"
-
-
-def _compute_bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    """두 좌표 (lat1, lon1) -> (lat2, lon2)의 진행 방위각(북=0, 시계방향=0~360) 계산"""
-    if abs(lat2 - lat1) < 1e-7 and abs(lon2 - lon1) < 1e-7:
-        return 0.0
-    phi1 = math.radians(lat1)
-    phi2 = math.radians(lat2)
-    dlon = math.radians(lon2 - lon1)
-    x = math.sin(dlon) * math.cos(phi2)
-    y = math.cos(phi1) * math.sin(phi2) - math.sin(phi1) * math.cos(phi2) * math.cos(dlon)
-    bearing = math.degrees(math.atan2(x, y))
-    return (bearing + 360.0) % 360.0
-
-
-@st.cache_data(show_spinner=False)
-def _build_arrow_png_data_url(
-    fill_rgba: tuple[int, int, int, int] = (239, 68, 68, 245),
-    outline_rgba: tuple[int, int, int, int] = (255, 255, 255, 255),
-) -> str:
     """위쪽(북=0도)을 가리키는 128x128 투명 배경 화살표 PNG를 data URL로 생성"""
     size = 128
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
@@ -678,18 +646,49 @@ def render_route(live: bool, base_url: str) -> None:
                 pickable=True,
             )
         )
-    center_df = df_buses if not df_buses.empty else df_coords
-    if not center_df.empty:
-        valid_busan = center_df[
-            center_df["lat"].between(34.9, 35.5) & center_df["lon"].between(128.7, 129.4)
-        ]
-        target_df = valid_busan if not valid_busan.empty else center_df
-        view = pdk.ViewState(
-            latitude=float(target_df["lat"].mean()),
-            longitude=float(target_df["lon"].mean()),
-            zoom=12,
-            pitch=0,
+        
+    my_loc = st.session_state.get("my_loc")
+    use_my_loc = bool(my_loc) and st.session_state.get("center_on_me", True)
+
+    # 내 위치 파란 점 표시
+    if my_loc:
+        df_me = pd.DataFrame([{"lat": my_loc["lat"], "lon": my_loc["lon"]}])
+        layers.append(
+            pdk.Layer(
+                "ScatterplotLayer",
+                data=df_me,
+                get_position=["lon", "lat"],
+                get_radius=30,
+                radius_min_pixels=7,
+                radius_max_pixels=14,
+                get_fill_color=[37, 99, 235, 255],
+                stroked=True,
+                get_line_color=[255, 255, 255, 255],
+                line_width_min_pixels=2,
+                pickable=False,
+            )
         )
+
+    center_df = df_buses if not df_buses.empty else df_coords
+    if use_my_loc or not center_df.empty:
+        if use_my_loc:
+            view = pdk.ViewState(
+                latitude=my_loc["lat"],
+                longitude=my_loc["lon"],
+                zoom=14,
+                pitch=0,
+            )
+        else:
+            valid_busan = center_df[
+                center_df["lat"].between(34.9, 35.5) & center_df["lon"].between(128.7, 129.4)
+            ]
+            target_df = valid_busan if not valid_busan.empty else center_df
+            view = pdk.ViewState(
+                latitude=float(target_df["lat"].mean()),
+                longitude=float(target_df["lon"].mean()),
+                zoom=12,
+                pitch=0,
+            )
         st.pydeck_chart(
             pdk.Deck(
                 layers=layers,
@@ -700,7 +699,7 @@ def render_route(live: bool, base_url: str) -> None:
         )
     else:
         st.info("지도에 표시할 좌표 데이터가 없습니다.")
-
+        
     c_bus_tbl, c_st_tbl = st.columns(2)
     with c_bus_tbl:
         st.subheader(f"현재 운행 중 버스 ({len(df_buses)}대)")
@@ -737,6 +736,8 @@ def render_route(live: bool, base_url: str) -> None:
             use_container_width=True,
             hide_index=True,
         )
+
+
 def main() -> None:
     init_state()
 
@@ -751,6 +752,20 @@ def main() -> None:
         st.divider()
         live = st.checkbox("실제 Busan BIMS API 호출", value=bool(get_api_key()))
         base_url = st.text_input("서비스 Base URL", value=DEFAULT_BASE_URL)
+
+        st.divider()
+        st.markdown("**내 위치**")
+        loc = streamlit_geolocation()
+        if loc and loc.get("latitude") is not None and loc.get("longitude") is not None:
+            st.session_state.my_loc = {
+                "lat": float(loc["latitude"]),
+                "lon": float(loc["longitude"]),
+            }
+        if st.session_state.get("my_loc"):
+            st.checkbox("지도를 내 위치 중심으로", key="center_on_me", value=True)
+        else:
+            st.caption("위 버튼을 누르고 브라우저의 위치 권한을 허용하세요.")
+            
         if not get_api_key():
             st.caption('`.streamlit/secrets.toml` 또는 Streamlit Secrets에 `busankey`를 설정하면 실데이터를 호출합니다.')
 
