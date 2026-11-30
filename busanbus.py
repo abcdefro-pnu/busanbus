@@ -540,6 +540,39 @@ def _build_arrow_png_data_url(
     return f"data:image/png;base64,{encoded}"
 
 
+def _compute_bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """두 좌표 (lat1, lon1) -> (lat2, lon2)의 진행 방위각(북=0, 시계방향=0~360) 계산"""
+    if abs(lat2 - lat1) < 1e-7 and abs(lon2 - lon1) < 1e-7:
+        return 0.0
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    dlon = math.radians(lon2 - lon1)
+    x = math.sin(dlon) * math.cos(phi2)
+    y = math.cos(phi1) * math.sin(phi2) - math.sin(phi1) * math.cos(phi2) * math.cos(dlon)
+    bearing = math.degrees(math.atan2(x, y))
+    return (bearing + 360.0) % 360.0
+
+
+@st.cache_data(show_spinner=False)
+def _build_arrow_png_data_url(
+    fill_rgba: tuple[int, int, int, int] = (239, 68, 68, 245),
+    outline_rgba: tuple[int, int, int, int] = (255, 255, 255, 255),
+) -> str:
+    """위쪽(북=0도)을 가리키는 128x128 투명 배경 화살표 PNG를 data URL로 생성"""
+    size = 128
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    arrow_points = [(64, 10), (110, 110), (64, 84), (18, 110)]
+    draw.polygon(arrow_points, fill=fill_rgba, outline=outline_rgba)
+    draw.line(arrow_points + [arrow_points[0]], fill=outline_rgba, width=6, joint="curve")
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/png;base64,{encoded}"
+
+
 def render_route(live: bool, base_url: str) -> None:
     route = st.session_state.selected_route
     h_title, h_fav = st.columns([5, 1])
@@ -601,7 +634,14 @@ def render_route(live: bool, base_url: str) -> None:
         df_buses["heading_deg"] = dir_labels
         arrow_url = _build_arrow_png_data_url()
         df_buses["icon_data"] = [
-            {"url": arrow_url, "width": 64, "height": 64, "anchorX": 32, "anchorY": 32}
+            {
+                "url": arrow_url,
+                "width": 128,
+                "height": 128,
+                "anchorX": 64,
+                "anchorY": 64,
+                "mask": False,
+            }
             for _ in range(len(df_buses))
         ]
 
@@ -629,7 +669,8 @@ def render_route(live: bool, base_url: str) -> None:
                 data=df_buses,
                 get_icon="icon_data",
                 get_position=["lon", "lat"],
-                get_size=34,
+                get_size=20,
+                size_scale=1,
                 size_units="pixels",
                 get_angle="angle",
                 pickable=True,
@@ -638,10 +679,15 @@ def render_route(live: bool, base_url: str) -> None:
 
     center_df = df_buses if not df_buses.empty else df_coords
     if not center_df.empty:
+        valid_busan = center_df[
+            center_df["lat"].between(34.9, 35.5) & center_df["lon"].between(128.7, 129.4)
+        ]
+        target_df = valid_busan if not valid_busan.empty else center_df
         view = pdk.ViewState(
-            latitude=float(center_df["lat"].mean()),
-            longitude=float(center_df["lon"].mean()),
+            latitude=float(target_df["lat"].mean()),
+            longitude=float(target_df["lon"].mean()),
             zoom=12,
+            pitch=0,
         )
         st.pydeck_chart(
             pdk.Deck(
