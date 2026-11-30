@@ -1,7 +1,10 @@
 from typing import Any
 from urllib.parse import quote
 import xml.etree.ElementTree as ET
-
+import base64
+import io
+import math
+from PIL import Image, ImageDraw
 import pandas as pd
 import pydeck as pdk
 import requests
@@ -504,6 +507,39 @@ def render_stop(live: bool, base_url: str) -> None:
                     })
 
 
+def _compute_bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """두 좌표 (lat1, lon1) -> (lat2, lon2)의 진행 방위각(북=0, 시계방향=0~360) 계산"""
+    if abs(lat2 - lat1) < 1e-7 and abs(lon2 - lon1) < 1e-7:
+        return 0.0
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    dlon = math.radians(lon2 - lon1)
+    x = math.sin(dlon) * math.cos(phi2)
+    y = math.cos(phi1) * math.sin(phi2) - math.sin(phi1) * math.cos(phi2) * math.cos(dlon)
+    bearing = math.degrees(math.atan2(x, y))
+    return (bearing + 360.0) % 360.0
+
+
+@st.cache_data(show_spinner=False)
+def _build_arrow_png_data_url(
+    fill_rgba: tuple[int, int, int, int] = (239, 68, 68, 245),
+    outline_rgba: tuple[int, int, int, int] = (255, 255, 255, 255),
+) -> str:
+    """위쪽(북=0도)을 가리키는 64x64 투명 배경 화살표 PNG를 data URL로 생성"""
+    size = 64
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    arrow_points = [(32, 6), (54, 54), (32, 42), (10, 54)]
+    draw.polygon(arrow_points, fill=fill_rgba, outline=outline_rgba)
+    draw.line(arrow_points + [arrow_points[0]], fill=outline_rgba, width=3, joint="curve")
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/png;base64,{encoded}"
+
+
 def render_route(live: bool, base_url: str) -> None:
     route = st.session_state.selected_route
     h_title, h_fav = st.columns([5, 1])
@@ -531,9 +567,43 @@ def render_route(live: bool, base_url: str) -> None:
         st.info("조회된 노선 정류소 및 버스 위치 데이터가 없습니다.")
         return
 
-    df_all = pd.DataFrame(records)
+    df_all = pd.DataFrame(records).sort_values("bstopidx").reset_index(drop=True)
     df_coords = df_all.dropna(subset=["lat", "lon"]).copy()
+
+    next_lat_map: dict[int, float] = {}
+    next_lon_map: dict[int, float] = {}
+    coord_rows = df_coords.to_dict("records")
+    for i in range(len(coord_rows) - 1):
+        curr_idx = int(coord_rows[i]["bstopidx"])
+        next_lat_map[curr_idx] = float(coord_rows[i + 1]["lat"])
+        next_lon_map[curr_idx] = float(coord_rows[i + 1]["lon"])
+
     df_buses = df_coords[df_coords["carno"].fillna("").astype(str).str.strip() != ""].copy()
+
+    if not df_buses.empty:
+        angles: list[float] = []
+        dir_labels: list[str] = []
+        for _, row in df_buses.iterrows():
+            idx_val = int(row["bstopidx"])
+            lat1 = float(row["lat"])
+            lon1 = float(row["lon"])
+            if idx_val in next_lat_map:
+                bearing = _compute_bearing_deg(lat1, lon1, next_lat_map[idx_val], next_lon_map[idx_val])
+            else:
+                dir_code = str(row.get("direction", "")).strip()
+                bearing = 90.0 if dir_code in ("1", "상행", "정방향") else (270.0 if dir_code in ("2", "하행", "역방향") else 0.0)
+
+            pydeck_angle = (-bearing) % 360.0
+            angles.append(pydeck_angle)
+            dir_labels.append(f"{bearing:.0f}°")
+
+        df_buses["angle"] = angles
+        df_buses["heading_deg"] = dir_labels
+        arrow_url = _build_arrow_png_data_url()
+        df_buses["icon_data"] = [
+            {"url": arrow_url, "width": 64, "height": 64, "anchorX": 32, "anchorY": 32}
+            for _ in range(len(df_buses))
+        ]
 
     st.subheader("실시간 운행 버스 위치 지도 (busInfoByRouteld)")
     layers = []
@@ -544,24 +614,24 @@ def render_route(live: bool, base_url: str) -> None:
                 "ScatterplotLayer",
                 data=df_coords,
                 get_position=["lon", "lat"],
-                get_radius=75,
-                get_fill_color=[100, 116, 139, 140],
+                get_radius=40,
+                radius_min_pixels=3,
+                radius_max_pixels=8,
+                get_fill_color=[148, 163, 184, 170],
                 pickable=True,
             )
         )
 
     if not df_buses.empty:
-        df_buses["bus_label"] = df_buses.apply(
-            lambda r: f"{r['carno']} ({'저상' if str(r.get('lowplate', '')) == '1' else '일반'})",
-            axis=1,
-        )
         layers.append(
             pdk.Layer(
-                "ScatterplotLayer",
+                "IconLayer",
                 data=df_buses,
+                get_icon="icon_data",
                 get_position=["lon", "lat"],
-                get_radius=210,
-                get_fill_color=[220, 38, 38, 230],
+                get_size=34,
+                size_units="pixels",
+                get_angle="angle",
                 pickable=True,
             )
         )
@@ -577,7 +647,7 @@ def render_route(live: bool, base_url: str) -> None:
             pdk.Deck(
                 layers=layers,
                 initial_view_state=view,
-                tooltip={"text": "{bstopnm} (순번 {bstopidx})\n차량: {carno}\nGPS시간: {gpsym}"},
+                tooltip={"text": "차량: {carno}\n정류장: {bstopnm} (순번 {bstopidx})\n진행방위: {heading_deg}\nGPS시간: {gpsym}"},
             ),
             use_container_width=True,
         )
@@ -589,11 +659,12 @@ def render_route(live: bool, base_url: str) -> None:
         st.subheader(f"현재 운행 중 버스 ({len(df_buses)}대)")
         if not df_buses.empty:
             st.dataframe(
-                df_buses[["carno", "bstopnm", "bstopidx", "gpsym", "lowplate"]].rename(
+                df_buses[["carno", "bstopnm", "bstopidx", "heading_deg", "gpsym", "lowplate"]].rename(
                     columns={
                         "carno": "차량번호",
                         "bstopnm": "위치 정류장",
                         "bstopidx": "순번",
+                        "heading_deg": "진행방위",
                         "gpsym": "GPS시간",
                         "lowplate": "저상(1)",
                     }
@@ -619,8 +690,6 @@ def render_route(live: bool, base_url: str) -> None:
             use_container_width=True,
             hide_index=True,
         )
-
-
 def main() -> None:
     init_state()
 
