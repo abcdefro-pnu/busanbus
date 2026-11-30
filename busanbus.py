@@ -1754,8 +1754,10 @@ def render_route_tables(df_all: pd.DataFrame, df_buses: pd.DataFrame) -> None:
 
     with col_stations:
         st.subheader(f"노선 정류소 목록 ({len(df_all)}개)", anchor=False)
+        stations = df_all[["bstopidx", "bstopnm", "arsno", "nodekn", "rpoint"]].copy()
+        stations["rpoint"] = stations["rpoint"].map(lambda value: "O" if str(value).strip() == "1" else "X")
         st.dataframe(
-            df_all[["bstopidx", "bstopnm", "arsno", "nodekn", "rpoint"]].rename(
+            stations.rename(
                 columns={
                     "bstopidx": "순번",
                     "bstopnm": "정류소명",
