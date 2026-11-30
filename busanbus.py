@@ -385,7 +385,7 @@ def build_all_stops(live: bool, base_url: str) -> list[Record]:
         stops = load_all_stops(base_url)
     else:
         stops = list(SAMPLE_STOPS)
-    return sorted(stops, key=lambda stop: (str(stop["bstopnm"]), str(stop["arsno"])))
+    return sorted(stops, key=stop_sort_key)
 
 
 def get_all_stops(live: bool, base_url: str) -> list[Record]:
@@ -1018,8 +1018,25 @@ STOP_GROUP_AUTO_EXPAND_LIMIT = 100
 STOP_GROUP_PAGE_SIZE = 100
 
 
+LEADING_BRACKET_PATTERN = re.compile(r"^\s*[\(\[（［][^\)\]）］]*[\)\]）］]\s*")
+
+
+def strip_leading_brackets(name: str) -> str:
+    text = name.strip()
+    while True:
+        stripped = LEADING_BRACKET_PATTERN.sub("", text, count=1)
+        if stripped == text or not stripped:
+            return text
+        text = stripped
+
+
+def stop_sort_key(stop: Record) -> tuple[str, str, str]:
+    name = str(stop["bstopnm"])
+    return strip_leading_brackets(name), name, str(stop["arsno"])
+
+
 def stop_group_name(stop: Record) -> str:
-    name = str(stop.get("bstopnm", "")).strip()
+    name = strip_leading_brackets(str(stop.get("bstopnm", "")))
     if not name:
         return "기타"
     first = name[0]
@@ -1039,7 +1056,7 @@ def group_stops_by_initial(stops: list[Record]) -> list[tuple[str, list[Record]]
     for stop in stops:
         groups.setdefault(stop_group_name(stop), []).append(stop)
     for members in groups.values():
-        members.sort(key=lambda stop: (str(stop["bstopnm"]), str(stop["arsno"])))
+        members.sort(key=stop_sort_key)
     return [(name, groups[name]) for name in STOP_GROUP_ORDER if name in groups]
 
 
@@ -1094,6 +1111,7 @@ def render_stop_results(stops: list[Record], live: bool, base_url: str, query: s
         return
     if len(stops) <= STOP_FLAT_LIST_LIMIT:
         lines_by_stop = get_stop_lines_map(stops, live, base_url)
+        st.caption(f"총 {len(stops):,}개 정류장")
         for stop in stops:
             render_stop_item(stop, lines_by_stop.get(str(stop["bstopid"]), []))
         return
@@ -1166,6 +1184,7 @@ def render_route_results(routes: list[Record]) -> None:
     if not routes:
         st.caption("노선 검색 결과가 없습니다.")
         return
+    st.caption(f"총 {len(routes):,}개의 노선 (유형별)")
     expand_all = len(routes) <= ROUTE_GROUP_AUTO_EXPAND_LIMIT
     for name, group in group_routes_by_type(routes):
         with st.expander(f"{name} ({len(group)}건)", expanded=expand_all):
