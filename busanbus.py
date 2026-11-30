@@ -2082,6 +2082,21 @@ def render_route(live: bool, base_url: str) -> None:
     render_route_tables(df_all, df_buses)
 
 
+LOCATION_PRIVACY_NOTE = """
+위 버튼을 누르고 브라우저의 위치 권한을 허용하면, 지도에 내 위치를 표시할 수 있습니다.
+
+**내 위치는 이렇게 사용됩니다**
+- 지도에 '내 위치' 점을 찍고, 지도를 내 위치 중심으로 옮기는 데에만 사용합니다.
+- 버튼을 누르고 직접 허용한 경우에만 확인합니다. 허용하지 않으면 위치를 받지 않습니다.
+
+**안전한 이유**
+- 위치는 지금 보고 있는 화면의 임시 메모리에만 있으며, 새로고침하거나 창을 닫으면 사라집니다.
+- 이 앱은 위치를 서버 저장소나 데이터베이스, 브라우저 저장 공간에 저장하지 않습니다.
+- 부산 버스 API 등 외부로 보내지 않으며, 다른 사용자에게도 보이지 않습니다.
+- 브라우저 설정에서 언제든 위치 권한을 취소할 수 있습니다.
+"""
+
+
 def render_location_controls() -> None:
     st.markdown("**내 위치**")
     location = streamlit_geolocation()
@@ -2091,13 +2106,11 @@ def render_location_controls() -> None:
             "lon": float(location["longitude"]),
         }
 
-    if not st.session_state.get("my_loc"):
-        st.caption("위 버튼을 누르고 브라우저의 위치 권한을 허용하세요.")
-        return
-
-    st.button("지도를 내 위치 중심으로", key="btn_focus_me", width="stretch", on_click=request_focus_me)
-    if st.session_state.get("focus_me"):
-        st.button("노선 중심으로 되돌리기", key="btn_focus_route", width="stretch", on_click=clear_focus_me)
+    if st.session_state.get("my_loc"):
+        st.button("지도를 내 위치 중심으로", key="btn_focus_me", width="stretch", on_click=request_focus_me)
+        if st.session_state.get("focus_me"):
+            st.button("노선 중심으로 되돌리기", key="btn_focus_route", width="stretch", on_click=clear_focus_me)
+    st.caption(LOCATION_PRIVACY_NOTE)
 
 
 def render_sidebar(live: bool) -> None:
