@@ -815,6 +815,10 @@ def inject_css() -> None:
             padding: 0 !important;
             box-sizing: border-box !important;
         }
+        .st-key-guide_box {
+            background: rgba(28, 131, 225, 0.1) !important;
+            border-color: rgba(28, 131, 225, 0.25) !important;
+        }
         [class*="st-key-favpage_"] {
             max-width: 48rem;
             margin-left: auto !important;
@@ -1543,8 +1547,8 @@ def favorite_stop_targets() -> tuple[str, ...]:
     return tuple(stop_refresh_target(stop) for stop in st.session_state.fav_stops)
 
 
-USAGE_GUIDE = """
-**이렇게 사용하세요**
+GUIDE_COLLAPSE_TOKEN = "__guide__"
+USAGE_GUIDE_BODY = """
 - **검색**: 정류장 이름, ARS 번호, 버스 번호를 입력하세요. 오타가 있으면 "혹시 ○○를 검색하셨나요?"로 알려드립니다.
 - **즐겨찾기**: ☆를 누르면 홈에 저장되고, 🗑️로 삭제합니다. ≡ 버튼에서 보고 싶은 노선만 고를 수 있습니다.
 - **도착 정보**: 노선 아래 작은 글씨는 다음 정류장 방면(반대편 정류장은 ARS 번호로 구분)입니다. 새로고침 버튼 옆에 마지막 새로고침 시각이 표시됩니다.
@@ -1559,7 +1563,20 @@ USAGE_GUIDE = """
 
 
 def render_usage_guide() -> None:
-    st.info(USAGE_GUIDE, icon=":material/info:")
+    is_collapsed = GUIDE_COLLAPSE_TOKEN in st.session_state.fav_collapsed
+    with st.container(border=True, key="guide_box"):
+        with st.container(key="favrow_guide"):
+            col_title, col_toggle = st.columns([5, 1])
+            col_title.markdown(":material/info: **이렇게 사용하세요**")
+            col_toggle.button(
+                ":material/keyboard_arrow_up:" if is_collapsed else ":material/keyboard_arrow_down:",
+                key="fp_toggle_guide",
+                help="사용법 펼치기" if is_collapsed else "사용법 접기",
+                on_click=toggle_favorite_collapse,
+                args=(GUIDE_COLLAPSE_TOKEN,),
+            )
+        if not is_collapsed:
+            st.markdown(USAGE_GUIDE_BODY)
 
 
 def render_home(live: bool, base_url: str) -> None:
