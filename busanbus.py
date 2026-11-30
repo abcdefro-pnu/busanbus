@@ -664,11 +664,25 @@ def inject_css() -> None:
         }
         [class*="st-key-del_"] button,
         [data-testid="stPopover"] button {
-            width: 100% !important;
+            width: 2.5rem !important;
+            min-width: 2.5rem !important;
             height: 2.5rem !important;
             min-height: 2.5rem !important;
             padding: 0 !important;
             box-sizing: border-box !important;
+        }
+        [class*="st-key-favrow_"] [data-testid="stHorizontalBlock"] {
+            flex-wrap: nowrap !important;
+            align-items: center !important;
+        }
+        [class*="st-key-favrow_"] [data-testid="stColumn"]:first-child {
+            flex: 1 1 0 !important;
+            min-width: 0 !important;
+        }
+        [class*="st-key-favrow_"] [data-testid="stColumn"]:not(:first-child) {
+            flex: 0 0 2.5rem !important;
+            width: 2.5rem !important;
+            min-width: 2.5rem !important;
         }
         [class*="st-key-del_"] button:hover {
             background: rgba(239, 68, 68, 0.12) !important;
@@ -1037,24 +1051,24 @@ def render_favorite_stop_boxes(live: bool, base_url: str) -> None:
         return
     for stop in list(stops):
         with st.container(border=True):
-            col_open, col_menu, col_delete = st.columns([5, 1, 1])
-            col_open.button(
-                f"{stop['bstopnm']} ({stop['arsno']})",
-                key=f"fav_s_{stop['bstopid']}",
-                width="stretch",
-                on_click=go_stop,
-                args=(stop,),
-            )
-            col_delete.button(
-                "🗑️",
-                key=f"del_s_{stop['bstopid']}",
-                width="stretch",
-                help="즐겨찾기 해제",
-                on_click=toggle_favorite,
-                args=(*STOP_FAVORITE, stop),
-            )
-            with col_menu:
-                render_line_visibility_menu(stop, live, base_url)
+            with st.container(key=f"favrow_s_{stop['bstopid']}"):
+                col_open, col_menu, col_delete = st.columns([5, 1, 1])
+                col_open.button(
+                    f"{stop['bstopnm']} ({stop['arsno']})",
+                    key=f"fav_s_{stop['bstopid']}",
+                    width="stretch",
+                    on_click=go_stop,
+                    args=(stop,),
+                )
+                with col_menu:
+                    render_line_visibility_menu(stop, live, base_url)
+                col_delete.button(
+                    "🗑️",
+                    key=f"del_s_{stop['bstopid']}",
+                    help="즐겨찾기 해제",
+                    on_click=toggle_favorite,
+                    args=(*STOP_FAVORITE, stop),
+                )
             render_stop_arrivals(stop, live, base_url, hidden_lines_for(stop))
 
 
@@ -1067,21 +1081,22 @@ def render_favorite_route_buttons() -> None:
         label = f"{route['buslinenum']}번"
         if route.get("startpoint") or route.get("endpoint"):
             label += f" ({route.get('startpoint', '')} ↔ {route.get('endpoint', '')})"
-        col_open, col_delete = st.columns([5, 1])
-        col_open.button(
-            label,
-            key=f"fav_r_{route['lineid']}",
-            width="stretch",
-            on_click=go_route,
-            args=(route,),
-        )
-        col_delete.button(
-            "🗑️",
-            key=f"del_r_{route['lineid']}",
-            help="즐겨찾기 해제",
-            on_click=toggle_favorite,
-            args=(*ROUTE_FAVORITE, route),
-        )
+        with st.container(key=f"favrow_r_{route['lineid']}"):
+            col_open, col_delete = st.columns([5, 1])
+            col_open.button(
+                label,
+                key=f"fav_r_{route['lineid']}",
+                width="stretch",
+                on_click=go_route,
+                args=(route,),
+            )
+            col_delete.button(
+                "🗑️",
+                key=f"del_r_{route['lineid']}",
+                help="즐겨찾기 해제",
+                on_click=toggle_favorite,
+                args=(*ROUTE_FAVORITE, route),
+            )
 
 
 STOP_GROUP_ORDER = ("ㄱ", "ㄴ", "ㄷ", "ㄹ", "ㅁ", "ㅂ", "ㅅ", "ㅇ", "ㅈ", "ㅊ", "ㅋ", "ㅌ", "ㅍ", "ㅎ", "숫자", "영문", "기타")
