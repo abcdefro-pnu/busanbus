@@ -1384,7 +1384,7 @@ def render_stop_item(stop: Record, lines: list[str]) -> None:
 
 
 def render_stop_results(stops: list[Record], live: bool, base_url: str, query: str) -> None:
-    st.subheader("정류장 검색")
+    st.subheader("정류장 검색", anchor=False)
     if not stops:
         st.caption("정류장 검색 결과가 없습니다.")
         return
@@ -1459,7 +1459,7 @@ def render_route_item(route: Record) -> None:
 
 
 def render_route_results(routes: list[Record]) -> None:
-    st.subheader("노선 검색")
+    st.subheader("노선 검색", anchor=False)
     if not routes:
         st.caption("노선 검색 결과가 없습니다.")
         return
@@ -1582,12 +1582,12 @@ def render_usage_guide() -> None:
 def render_home(live: bool, base_url: str) -> None:
     col_head, col_guide = st.columns([1.35, 1])
     with col_head:
-        st.title("부산 버스정보시스템 (Busan BIMS)")
+        st.title("부산 버스정보시스템 (Busan BIMS)", anchor=False)
         st.caption("공공데이터 오픈API 활용가이드 v2.0 기준 — 검색·즐겨찾기 홈 화면")
     with col_guide:
         render_usage_guide()
 
-    st.subheader("즐겨찾기")
+    st.subheader("즐겨찾기", anchor=False)
     render_refresh_button("도착 정보 새로고침", "home_refresh", favorite_stop_targets())
     col_stops, col_routes = st.columns(2)
     with col_stops:
@@ -1621,7 +1621,7 @@ def toggle_favorite_collapse(bstopid: str) -> None:
 
 
 def render_favorites(live: bool, base_url: str) -> None:
-    st.title("즐겨찾기 정류장")
+    st.title("즐겨찾기 정류장", anchor=False)
     stops: list[Record] = st.session_state.fav_stops
     if not stops:
         render_empty_state("즐겨찾기한 정류장이 없습니다.", large=True)
@@ -1635,7 +1635,7 @@ def render_favorites(live: bool, base_url: str) -> None:
             with st.container(key=f"favpage_{bstopid}"):
                 col_title, col_toggle, col_detail, col_delete = st.columns(4)
                 with col_title:
-                    st.subheader(stop["bstopnm"])
+                    st.subheader(stop["bstopnm"], anchor=False)
                     st.caption(f"ARS 번호: {stop['arsno']}")
                 col_toggle.button(
                     ":material/keyboard_arrow_up:" if is_collapsed else ":material/keyboard_arrow_down:",
@@ -1664,7 +1664,7 @@ def render_favorites(live: bool, base_url: str) -> None:
 def render_stop_card(item: Record, stop: Record, index: int, direction: str = "") -> None:
     with st.container(border=True):
         col_line, col_front, col_rear, col_action = st.columns([2, 2.5, 2.5, 2])
-        col_line.markdown(f"### {item.get('lineno', '-')}번")
+        col_line.subheader(f"{item.get('lineno', '-')}번", anchor=False)
         col_line.caption(f"{item.get('bustype', '')}" + (f" · {direction}" if direction else ""))
 
         front_type = "저상" if str(item.get("lowplate1", "")) == "1" else "일반"
@@ -1702,7 +1702,7 @@ def render_stop(live: bool, base_url: str) -> None:
     stop = st.session_state.selected_stop
     col_title, col_favorite = st.columns([5, 1])
     with col_title:
-        st.title(f"정류장: {stop['bstopnm']}")
+        st.title(f"정류장: {stop['bstopnm']}", anchor=False)
         st.caption(f"정류소ID: {stop['bstopid']} | ARS 번호: {stop['arsno']} | 구분: {stop.get('stoptype', '일반')}")
     with col_favorite:
         st.button(
@@ -1724,7 +1724,7 @@ def render_stop(live: bool, base_url: str) -> None:
         return
 
     ordered = sorted(arrivals, key=lambda row: eta_sort_key(str(row.get("min1", ""))))
-    st.subheader(f"경유 노선 실시간 도착 정보 ({len(ordered)}개 노선)")
+    st.subheader(f"경유 노선 실시간 도착 정보 ({len(ordered)}개 노선)", anchor=False)
     directions = build_direction_labels(stop, ordered, live, base_url)
     for index, item in enumerate(ordered):
         render_stop_card(item, stop, index, directions.get(str(item.get("lineno", "")).strip(), ""))
@@ -1733,7 +1733,7 @@ def render_stop(live: bool, base_url: str) -> None:
 def render_route_tables(df_all: pd.DataFrame, df_buses: pd.DataFrame) -> None:
     col_buses, col_stations = st.columns(2)
     with col_buses:
-        st.subheader(f"현재 운행 중 버스 ({len(df_buses)}대)")
+        st.subheader(f"현재 운행 중 버스 ({len(df_buses)}대)", anchor=False)
         if df_buses.empty:
             st.caption("현재 좌표가 잡힌 운행 차량이 없습니다.")
         else:
@@ -1753,7 +1753,7 @@ def render_route_tables(df_all: pd.DataFrame, df_buses: pd.DataFrame) -> None:
             )
 
     with col_stations:
-        st.subheader(f"노선 정류소 목록 ({len(df_all)}개)")
+        st.subheader(f"노선 정류소 목록 ({len(df_all)}개)", anchor=False)
         st.dataframe(
             df_all[["bstopidx", "bstopnm", "arsno", "nodekn", "rpoint"]].rename(
                 columns={
@@ -1773,7 +1773,7 @@ def render_route(live: bool, base_url: str) -> None:
     route = st.session_state.selected_route
     col_title, col_favorite = st.columns([5, 1])
     with col_title:
-        st.title(f"노선: {route.get('buslinenum', '')}번")
+        st.title(f"노선: {route.get('buslinenum', '')}번", anchor=False)
         meta = [f"노선ID: {route.get('lineid', '')}"]
         if route.get("bustype"):
             meta.append(f"종류: {route['bustype']}")
@@ -1804,7 +1804,7 @@ def render_route(live: bool, base_url: str) -> None:
     my_loc = st.session_state.get("my_loc")
     focus_me = bool(my_loc) and st.session_state.get("focus_me", False)
 
-    st.subheader("실시간 운행 버스 위치 지도")
+    st.subheader("실시간 운행 버스 위치 지도", anchor=False)
     view = build_view_state(df_coords, df_buses, my_loc, focus_me)
     if view is None:
         st.info("지도에 표시할 좌표 데이터가 없습니다.")
@@ -1844,7 +1844,7 @@ def render_location_controls() -> None:
 
 def render_sidebar(live: bool) -> None:
     with st.sidebar:
-        st.header("화면 이동")
+        st.header("화면 이동", anchor=False)
         st.radio("메뉴", PAGES, key="page")
 
         st.divider()
