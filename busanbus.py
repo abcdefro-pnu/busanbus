@@ -676,6 +676,7 @@ def inject_css() -> None:
         [class*="st-key-favpage_"] [data-testid="stHorizontalBlock"] {
             flex-wrap: nowrap !important;
             align-items: center !important;
+            gap: clamp(1rem, 4vw, 4rem) !important;
         }
         [class*="st-key-favpage_"] [data-testid="stColumn"]:first-child {
             flex: 1 1 0 !important;
@@ -688,12 +689,9 @@ def inject_css() -> None:
             min-width: 2.5rem !important;
         }
         [class*="st-key-favpage_"] [data-testid="stColumn"]:nth-child(3) {
-            flex: 0 0 8rem !important;
-            width: 8rem !important;
-            min-width: 8rem !important;
-        }
-        [class*="st-key-favpage_"] [data-testid="stColumn"]:nth-child(3) button {
-            width: 100% !important;
+            flex: 0 0 auto !important;
+            width: auto !important;
+            min-width: 0 !important;
         }
         [class*="st-key-favrow_"] [data-testid="stHorizontalBlock"] {
             flex-wrap: nowrap !important;
