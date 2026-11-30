@@ -5,3 +5,4 @@ requests
 pandas
 pydeck
 Pillow
+streamlit-local-storage
