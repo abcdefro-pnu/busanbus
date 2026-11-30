@@ -6,6 +6,8 @@ import json
 import math
 import re
 import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
 import xml.etree.ElementTree as ET
 from typing import Any
 from urllib.parse import quote
@@ -168,6 +170,7 @@ def init_state() -> None:
         "selected_route": SAMPLE_ROUTES[0],
         "fav_stops": [],
         "fav_routes": [],
+        "refresh_times": {},
         "stop_group_toggled": set(),
         "stop_group_limits": {},
         "fav_loaded": False,
@@ -1220,12 +1223,48 @@ def render_search_suggestions(
         )
 
 
+REFRESH_TIMEZONE = ZoneInfo("Asia/Seoul")
+REFRESH_ARRIVALS = "arrivals"
+REFRESH_ROUTE = "route"
+
+
+def refresh_cache(scope: str) -> None:
+    if scope == REFRESH_ROUTE:
+        fetch_route_stations_and_buses.clear()
+    else:
+        fetch_stop_arrivals.clear()
+    st.session_state.refresh_times[scope] = datetime.now(REFRESH_TIMEZONE)
+
+
+def format_refresh_time(moment: datetime) -> str:
+    period = "오전" if moment.hour < 12 else "오후"
+    hour = moment.hour % 12 or 12
+    return f"{period} {hour}:{moment.minute:02d}분에 새로고침함"
+
+
+def render_refresh_caption(scope: str) -> None:
+    moment = st.session_state.refresh_times.get(scope)
+    if moment:
+        st.caption(format_refresh_time(moment))
+
+
+def render_refresh_button(label: str, key: str, scope: str, stacked: bool = False) -> None:
+    if stacked:
+        st.button(label, key=key, width="stretch", on_click=refresh_cache, args=(scope,))
+        render_refresh_caption(scope)
+        return
+    col_button, col_time = st.columns([1, 2], vertical_alignment="center")
+    col_button.button(label, key=key, width="stretch", on_click=refresh_cache, args=(scope,))
+    with col_time:
+        render_refresh_caption(scope)
+
+
 def render_home(live: bool, base_url: str) -> None:
     st.title("부산 버스정보시스템 (Busan BIMS)")
     st.caption("공공데이터 오픈API 활용가이드 v2.0 기준 — 검색·즐겨찾기 홈 화면")
 
     st.subheader("즐겨찾기")
-    st.button("도착 정보 새로고침", key="home_refresh", on_click=fetch_stop_arrivals.clear)
+    render_refresh_button("도착 정보 새로고침", "home_refresh", REFRESH_ARRIVALS)
     col_stops, col_routes = st.columns(2)
     with col_stops:
         st.markdown("**즐겨찾기 정류장**")
@@ -1258,7 +1297,7 @@ def render_favorites(live: bool, base_url: str) -> None:
         render_empty_state("즐겨찾기한 정류장이 없습니다.", large=True)
         return
 
-    st.button("도착 정보 새로고침", key="favorites_refresh", on_click=fetch_stop_arrivals.clear)
+    render_refresh_button("도착 정보 새로고침", "favorites_refresh", REFRESH_ARRIVALS)
     for position, stop in enumerate(list(stops)):
         col_title, col_detail, col_delete = st.columns([6, 1.4, 1])
         col_title.subheader(stop["bstopnm"])
@@ -1339,7 +1378,7 @@ def render_stop(live: bool, base_url: str) -> None:
         mode = st.selectbox("도착정보 조회 오퍼레이션 선택", [ARRIVAL_BY_STOP_ID, ARRIVAL_BY_ARS])
     with col_refresh:
         st.write("")
-        st.button("실시간 도착 새로고침", key="stop_refresh", width="stretch", on_click=fetch_stop_arrivals.clear)
+        render_refresh_button("도착 정보 새로고침", "stop_refresh", REFRESH_ARRIVALS, stacked=True)
 
     arrivals = fetch_stop_arrivals(str(stop["bstopid"]), str(stop["arsno"]), mode, live, base_url)
     if not arrivals:
@@ -1413,7 +1452,7 @@ def render_route(live: bool, base_url: str) -> None:
             args=(*ROUTE_FAVORITE, route),
         )
 
-    st.button("실시간 버스 위치 새로고침", key="route_refresh", on_click=fetch_route_stations_and_buses.clear)
+    render_refresh_button("실시간 버스 위치 새로고침", "route_refresh", REFRESH_ROUTE)
 
     records = fetch_route_stations_and_buses(str(route["lineid"]), live, base_url)
     if not records:
