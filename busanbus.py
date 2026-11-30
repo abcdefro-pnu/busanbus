@@ -9,7 +9,7 @@ import streamlit as st
 
 st.set_page_config(page_title="부산 버스정보시스템 (Busan BIMS v2.0)", layout="wide")
 
-DEFAULT_BASE_URL = "http://apis.data.go.kr/6260000/Busan BIMS"
+DEFAULT_BASE_URL = "https://apis.data.go.kr/6260000/BusanBIMS"
 
 # ---------------------------------------------------------------------------
 # 1. 폴백/테스트용 샘플 데이터 (활용가이드 v2.0 필드 구조 기준)
