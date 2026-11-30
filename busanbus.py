@@ -648,7 +648,7 @@ def render_route(live: bool, base_url: str) -> None:
     st.subheader("실시간 운행 버스 위치 지도 (busInfoByRouteld)")
     layers = []
 
-        if not df_coords.empty:
+    if not df_coords.empty:
         layers.append(
             pdk.Layer(
                 "ScatterplotLayer",
