@@ -16,6 +16,7 @@ import requests
 import streamlit as st
 from PIL import Image, ImageDraw
 from streamlit_geolocation import streamlit_geolocation
+from streamlit_local_storage import LocalStorage
 
 st.set_page_config(page_title="부산 버스정보시스템 (Busan BIMS v2.0)", layout="wide")
 
@@ -32,6 +33,7 @@ PAGES = [PAGE_HOME, PAGE_STOP, PAGE_ROUTE, PAGE_FAVORITES]
 ARRIVAL_BY_STOP_ID = "정류장ID(stopArrByBstopid)"
 ARRIVAL_BY_ARS = "ARS번호(bitArrByArsno)"
 
+FAVORITES_STORAGE_KEY = "busanbus_favorites_v1"
 STOP_FAVORITE = ("fav_stops", "bstopid")
 ROUTE_FAVORITE = ("fav_routes", "lineid")
 
@@ -164,8 +166,11 @@ def init_state() -> None:
         "page": PAGE_HOME,
         "selected_stop": SAMPLE_STOPS[0],
         "selected_route": SAMPLE_ROUTES[0],
-        "fav_stops": [SAMPLE_STOPS[0]],
-        "fav_routes": [SAMPLE_ROUTES[0]],
+        "fav_stops": [],
+        "fav_routes": [],
+        "fav_loaded": False,
+        "fav_dirty": False,
+        "fav_save_count": 0,
         "my_loc": None,
         "focus_me": False,
         "map_nonce": 0,
@@ -198,6 +203,7 @@ def toggle_favorite(state_key: str, id_field: str, item: Record) -> None:
         st.session_state[state_key] = [saved for saved in saved_items if str(saved[id_field]) != target]
     else:
         st.session_state[state_key] = [*saved_items, item]
+    st.session_state.fav_dirty = True
 
 
 def request_focus_me() -> None:
@@ -1325,8 +1331,55 @@ PAGE_RENDERERS = {
 }
 
 
+def parse_stored_favorites(raw: Any) -> tuple[list[Record], list[Record]] | None:
+    data = raw
+    for _ in range(3):
+        if isinstance(data, (str, bytes)):
+            try:
+                data = json.loads(data)
+            except ValueError:
+                return None
+    if not isinstance(data, dict):
+        return None
+    stops = [item for item in data.get("stops", []) if isinstance(item, dict) and "bstopid" in item]
+    routes = [item for item in data.get("routes", []) if isinstance(item, dict) and "lineid" in item]
+    return stops, routes
+
+
+def sync_favorites_storage() -> None:
+    storage = LocalStorage()
+    if st.session_state.fav_dirty:
+        payload = json.dumps(
+            {"stops": st.session_state.fav_stops, "routes": st.session_state.fav_routes},
+            ensure_ascii=False,
+        )
+        st.session_state.fav_save_count += 1
+        storage.setItem(
+            FAVORITES_STORAGE_KEY,
+            payload,
+            key=f"fav_save_{st.session_state.fav_save_count}",
+        )
+        st.session_state.fav_dirty = False
+        st.session_state.fav_loaded = True
+        return
+    if st.session_state.fav_loaded:
+        return
+    try:
+        stored = storage.getItem(FAVORITES_STORAGE_KEY)
+    except Exception:
+        return
+    if stored is None:
+        return
+    parsed = parse_stored_favorites(stored)
+    st.session_state.fav_loaded = True
+    if parsed is not None:
+        st.session_state.fav_stops, st.session_state.fav_routes = parsed
+        st.rerun()
+
+
 def main() -> None:
     init_state()
+    sync_favorites_storage()
     inject_css()
 
     live = bool(get_api_key())
