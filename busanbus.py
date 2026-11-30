@@ -5,7 +5,9 @@ import io
 import json
 import math
 import re
+import threading
 import time
+from collections import deque
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import xml.etree.ElementTree as ET
@@ -170,6 +172,8 @@ def init_state() -> None:
         "selected_route": SAMPLE_ROUTES[0],
         "fav_stops": [],
         "fav_routes": [],
+        "run_times": [],
+        "throttled_until": 0.0,
         "fav_collapsed": set(),
         "collapsed_loaded": False,
         "collapsed_dirty": False,
@@ -232,6 +236,160 @@ def clear_focus_me() -> None:
     st.session_state.map_nonce += 1
 
 
+DAILY_LIMIT_PER_OPERATION = 10000
+USAGE_NOTICE_RATIO = 0.8
+USAGE_HIGH_RATIO = 0.9
+BURST_WINDOW_SECONDS = 60
+BURST_CALL_LIMIT = 300
+BURST_PAUSE_SECONDS = 120
+SESSION_RUN_WINDOW_SECONDS = 10
+SESSION_RUN_LIMIT = 40
+SESSION_PAUSE_SECONDS = 30
+REFRESH_MIN_INTERVAL_SECONDS = 10
+STOP_LINES_LOOKUP_LIMIT = 5
+ARRIVAL_BASE_TTL_SECONDS = 20
+ROUTE_BASE_TTL_SECONDS = 20
+GUARD_TIMEZONE = ZoneInfo("Asia/Seoul")
+OPERATION_LABELS = {
+    "stopArrByBstopid": "정류장 도착 정보",
+    "bitArrByArsno": "정류장 도착 정보(ARS)",
+    "busInfo": "노선 정보",
+    "busInfoByRouteId": "노선 정류소·버스 위치",
+    "busStopList": "정류장 정보",
+}
+
+
+class QuotaExceededError(RuntimeError):
+    pass
+
+
+class ApiPausedError(RuntimeError):
+    pass
+
+
+def make_guard_state() -> dict[str, Any]:
+    return {
+        "lock": threading.Lock(),
+        "day": "",
+        "counts": {},
+        "recent": deque(),
+        "paused_until": 0.0,
+        "blocked_ops": set(),
+        "last_good": {},
+    }
+
+
+@st.cache_resource(show_spinner=False)
+def api_guard_state() -> dict[str, Any]:
+    return make_guard_state()
+
+
+ACTIVE_GUARD: dict[str, Any] = {}
+
+
+def guard_state() -> dict[str, Any]:
+    state = ACTIVE_GUARD.get("state")
+    if state is None:
+        state = make_guard_state()
+        ACTIVE_GUARD["state"] = state
+    return state
+
+
+def guard_roll_day(state: dict[str, Any]) -> None:
+    today = datetime.now(GUARD_TIMEZONE).strftime("%Y-%m-%d")
+    if state["day"] != today:
+        state["day"] = today
+        state["counts"] = {}
+        state["blocked_ops"] = set()
+
+
+def guard_before_call(operation: str) -> None:
+    state = guard_state()
+    now = time.time()
+    with state["lock"]:
+        guard_roll_day(state)
+        if operation in state["blocked_ops"] or state["counts"].get(operation, 0) >= DAILY_LIMIT_PER_OPERATION:
+            state["blocked_ops"].add(operation)
+            raise QuotaExceededError(f"{operation} 일일 호출 한도를 모두 사용했습니다.")
+        if now < state["paused_until"]:
+            raise ApiPausedError("비정상적으로 많은 요청이 감지되어 조회를 잠시 멈췄습니다.")
+        recent: deque[float] = state["recent"]
+        while recent and now - recent[0] > BURST_WINDOW_SECONDS:
+            recent.popleft()
+        if len(recent) >= BURST_CALL_LIMIT:
+            state["paused_until"] = now + BURST_PAUSE_SECONDS
+            recent.clear()
+            raise ApiPausedError("비정상적으로 많은 요청이 감지되어 조회를 잠시 멈췄습니다.")
+        recent.append(now)
+        state["counts"][operation] = state["counts"].get(operation, 0) + 1
+
+
+def guard_mark_quota_exceeded(operation: str) -> None:
+    state = guard_state()
+    with state["lock"]:
+        state["blocked_ops"].add(operation)
+
+
+def guard_status() -> dict[str, Any]:
+    state = guard_state()
+    with state["lock"]:
+        guard_roll_day(state)
+        counts = dict(state["counts"])
+        blocked = sorted(OPERATION_LABELS.get(op, op) for op in state["blocked_ops"])
+        paused_seconds = max(0, math.ceil(state["paused_until"] - time.time()))
+    ratio = max(counts.values(), default=0) / DAILY_LIMIT_PER_OPERATION
+    return {"blocked": blocked, "paused_seconds": paused_seconds, "ratio": ratio}
+
+
+def guard_ttl_multiplier() -> int:
+    ratio = guard_status()["ratio"]
+    if ratio >= USAGE_HIGH_RATIO:
+        return 4
+    if ratio >= USAGE_NOTICE_RATIO:
+        return 2
+    return 1
+
+
+def cache_bucket(base_seconds: int) -> int:
+    return int(time.time() // (base_seconds * guard_multiplier_cached()))
+
+
+def guard_multiplier_cached() -> int:
+    cached = ACTIVE_GUARD.get("multiplier")
+    now = time.time()
+    if cached is not None and now - cached[0] < 5:
+        return cached[1]
+    value = guard_ttl_multiplier()
+    ACTIVE_GUARD["multiplier"] = (now, value)
+    return value
+
+
+def is_guard_error(exc: Exception) -> bool:
+    return isinstance(exc, (QuotaExceededError, ApiPausedError))
+
+
+def remember_good(key: str, value: list[Record]) -> None:
+    state = guard_state()
+    with state["lock"]:
+        state["last_good"][key] = value
+
+
+def recall_good(key: str) -> list[Record]:
+    state = guard_state()
+    with state["lock"]:
+        return list(state["last_good"].get(key, []))
+
+
+def report_live_error(label: str, exc: Exception) -> None:
+    if not is_guard_error(exc):
+        st.warning(f"{label} 오류: {exc}")
+
+
+def is_quota_response(code: str, message: str) -> bool:
+    upper = message.upper()
+    return code == "22" or "LIMITED" in upper or "EXCEEDS" in upper or "한도" in message or "초과" in message
+
+
 def get_api_key() -> str:
     try:
         api_key = str(st.secrets["busankey"]).strip()
@@ -250,14 +408,23 @@ def call_bims_xml(operation: str, params: Record, base_url: str = DEFAULT_BASE_U
         if value is not None and str(value).strip() != "":
             query_items.append(f"{name}={quote(str(value).strip())}")
 
+    guard_before_call(operation)
     url = f"{base_url.rstrip('/')}/{operation}?{'&'.join(query_items)}"
     response = requests.get(url, timeout=8)
+    if response.status_code == 429:
+        guard_mark_quota_exceeded(operation)
+        raise QuotaExceededError(f"{operation} 호출 한도를 초과했습니다.")
     response.raise_for_status()
 
     root = ET.fromstring(response.content)
-    result_code = (root.findtext(".//resultCode") or "").strip()
-    result_msg = (root.findtext(".//resultMsg") or "").strip()
+    result_code = (root.findtext(".//resultCode") or root.findtext(".//returnReasonCode") or "").strip()
+    result_msg = (
+        root.findtext(".//resultMsg") or root.findtext(".//returnAuthMsg") or root.findtext(".//errMsg") or ""
+    ).strip()
     if result_code and result_code != "00":
+        if is_quota_response(result_code, result_msg):
+            guard_mark_quota_exceeded(operation)
+            raise QuotaExceededError(f"{operation} 호출 한도를 초과했습니다. [{result_code}]")
         raise RuntimeError(f"OpenAPI 오류 [{result_code}]: {result_msg}")
 
     rows: list[dict[str, str]] = []
@@ -487,22 +654,10 @@ def fetch_stops(query: str, live: bool, base_url: str) -> list[Record]:
                     params["arsno"] = keyword
                 else:
                     params["bstopnm"] = keyword
-            parsed: list[Record] = []
-            for row in call_bims_xml("busStopList", params, base_url):
-                lon = pd.to_numeric(row.get("gpsx"), errors="coerce")
-                lat = pd.to_numeric(row.get("gpsy"), errors="coerce")
-                parsed.append({
-                    "bstopid": row.get("bstopid", ""),
-                    "bstopnm": row.get("bstopnm", ""),
-                    "arsno": row.get("arsno", "-"),
-                    "gpsx": float(lon) if pd.notna(lon) else 129.0756,
-                    "gpsy": float(lat) if pd.notna(lat) else 35.1796,
-                    "stoptype": row.get("stoptype", "일반"),
-                })
-            if parsed:
-                return parsed
+            return [parse_stop_row(row) for row in call_bims_xml("busStopList", params, base_url)]
         except Exception as exc:
-            st.warning(f"정류소정보 조회 오류 — 샘플 표시: {exc}")
+            report_live_error("정류소정보 조회", exc)
+            return []
 
     if not keyword:
         return SAMPLE_STOPS
@@ -535,10 +690,10 @@ def fetch_routes(query: str, live: bool, base_url: str) -> list[Record]:
                     "endtime": row.get("endtime", ""),
                     "headway": row.get("headway", ""),
                 })
-            if parsed:
-                return parsed
+            return parsed
         except Exception as exc:
-            st.warning(f"노선정보 조회 오류 — 샘플 표시: {exc}")
+            report_live_error("노선정보 조회", exc)
+            return []
 
     if not keyword:
         return SAMPLE_ROUTES
@@ -550,15 +705,19 @@ def fetch_routes(query: str, live: bool, base_url: str) -> list[Record]:
     ]
 
 
-@st.cache_data(ttl=20, show_spinner=False)
-def fetch_stop_arrivals(bstopid: str, arsno: str, mode: str, live: bool, base_url: str, nonce: int = 0) -> list[Record]:
+@st.cache_data(ttl=600, show_spinner=False)
+def fetch_stop_arrivals(
+    bstopid: str, arsno: str, mode: str, live: bool, base_url: str, nonce: int = 0, bucket: int = 0
+) -> list[Record]:
     if live and get_api_key():
+        memory_key = f"arrivals:{bstopid}:{mode}"
         try:
             rows = request_arrivals(bstopid, arsno, mode, base_url)
-            if rows:
-                return rows
+            remember_good(memory_key, rows)
+            return rows
         except Exception as exc:
-            st.warning(f"정류소 도착정보 조회 오류 — 샘플 표시: {exc}")
+            report_live_error("정류소 도착정보 조회", exc)
+            return recall_good(memory_key) if is_guard_error(exc) else []
     return SAMPLE_ARRIVALS_BY_STOP.get(str(bstopid), [])
 
 
@@ -630,17 +789,7 @@ def route_sequence_store() -> dict[str, tuple[float, list[Record], bool]]:
 
 def request_route_sequence(lineid: str, live: bool, base_url: str, api_key: str) -> list[Record]:
     if live and api_key:
-        rows: list[dict[str, str]] = []
-        last_error: Exception | None = None
-        for operation in ("busInfoByRouteId", "busInfoByRouteld"):
-            try:
-                rows = call_bims_xml(operation, {"lineid": lineid}, base_url)
-                last_error = None
-                break
-            except Exception as exc:
-                last_error = exc
-        if last_error is not None:
-            raise last_error
+        rows = call_bims_xml("busInfoByRouteId", {"lineid": lineid}, base_url)
     else:
         rows = [
             {key: str(value) for key, value in row.items()}
@@ -756,43 +905,38 @@ def build_direction_labels(stop: Record, arrivals: list[Record], live: bool, bas
     return labels
 
 
-@st.cache_data(ttl=20, show_spinner=False)
-def fetch_route_stations_and_buses(lineid: str, live: bool, base_url: str, nonce: int = 0) -> list[Record]:
-    if live and get_api_key() and lineid:
-        rows: list[dict[str, str]] = []
-        last_error: Exception | None = None
-        for operation in ("busInfoByRouteId", "busInfoByRouteld"):
-            try:
-                rows = call_bims_xml(operation, {"lineid": lineid}, base_url)
-                last_error = None
-                break
-            except Exception as exc:
-                last_error = exc
-
-        if last_error is not None:
-            st.warning(f"노선 정류소/버스 위치 조회 오류 — 샘플 표시: {last_error}")
-        elif rows:
-            parsed: list[Record] = []
-            for row in rows:
-                lat = pd.to_numeric(row.get("lat") or row.get("gpsy"), errors="coerce")
-                lon = pd.to_numeric(row.get("lin") or row.get("lon") or row.get("gpsx"), errors="coerce")
-                seq = pd.to_numeric(row.get("bstopidx"), errors="coerce")
-                parsed.append({
-                    "bstopidx": int(seq) if pd.notna(seq) else 0,
-                    "bstopnm": row.get("bstopnm", ""),
-                    "arsno": row.get("arsno", ""),
-                    "nodeid": row.get("nodeid", ""),
-                    "nodekn": row.get("nodekn", ""),
-                    "rpoint": row.get("rpoint", "0"),
-                    "lat": float(lat) if pd.notna(lat) else None,
-                    "lon": float(lon) if pd.notna(lon) else None,
-                    "carno": row.get("carno", ""),
-                    "direction": row.get("direction", ""),
-                    "gpsym": row.get("gpsym", ""),
-                    "lowplate": row.get("lowplate", ""),
-                })
-            if parsed:
-                return parsed
+@st.cache_data(ttl=600, show_spinner=False)
+def fetch_route_stations_and_buses(lineid: str, live: bool, base_url: str, nonce: int = 0, bucket: int = 0) -> list[Record]:
+    if live and get_api_key():
+        if not lineid:
+            return []
+        memory_key = f"route:{lineid}"
+        try:
+            rows = call_bims_xml("busInfoByRouteId", {"lineid": lineid}, base_url)
+        except Exception as exc:
+            report_live_error("노선 정류소/버스 위치 조회", exc)
+            return recall_good(memory_key) if is_guard_error(exc) else []
+        parsed: list[Record] = []
+        for row in rows:
+            lat = pd.to_numeric(row.get("lat") or row.get("gpsy"), errors="coerce")
+            lon = pd.to_numeric(row.get("lin") or row.get("lon") or row.get("gpsx"), errors="coerce")
+            seq = pd.to_numeric(row.get("bstopidx"), errors="coerce")
+            parsed.append({
+                "bstopidx": int(seq) if pd.notna(seq) else 0,
+                "bstopnm": row.get("bstopnm", ""),
+                "arsno": row.get("arsno", ""),
+                "nodeid": row.get("nodeid", ""),
+                "nodekn": row.get("nodekn", ""),
+                "rpoint": row.get("rpoint", "0"),
+                "lat": float(lat) if pd.notna(lat) else None,
+                "lon": float(lon) if pd.notna(lon) else None,
+                "carno": row.get("carno", ""),
+                "direction": row.get("direction", ""),
+                "gpsym": row.get("gpsym", ""),
+                "lowplate": row.get("lowplate", ""),
+            })
+        remember_good(memory_key, parsed)
+        return parsed
 
     return SAMPLE_LINE_STATIONS_AND_BUSES.get(str(lineid), [])
 
@@ -920,7 +1064,13 @@ def render_arrival_lines(arrivals: list[Record], directions: dict[str, str] | No
 
 def get_stop_arrivals(stop: Record, live: bool, base_url: str) -> list[Record]:
     return fetch_stop_arrivals(
-        str(stop["bstopid"]), str(stop["arsno"]), ARRIVAL_BY_STOP_ID, live, base_url, refresh_nonce(stop_refresh_target(stop))
+        str(stop["bstopid"]),
+        str(stop["arsno"]),
+        ARRIVAL_BY_STOP_ID,
+        live,
+        base_url,
+        refresh_nonce(stop_refresh_target(stop)),
+        cache_bucket(ARRIVAL_BASE_TTL_SECONDS),
     )
 
 
@@ -1389,7 +1539,7 @@ def render_stop_results(stops: list[Record], live: bool, base_url: str, query: s
         st.caption("정류장 검색 결과가 없습니다.")
         return
     if len(stops) <= STOP_FLAT_LIST_LIMIT:
-        lines_by_stop = get_stop_lines_map(stops, live, base_url)
+        lines_by_stop = get_stop_lines_map(stops, live, base_url) if len(stops) <= STOP_LINES_LOOKUP_LIMIT else {}
         st.caption(f"총 {len(stops):,}개 정류장")
         for stop in stops:
             render_stop_item(stop, lines_by_stop.get(str(stop["bstopid"]), []))
@@ -1519,9 +1669,21 @@ def refresh_nonce(target: str) -> int:
 
 def refresh_targets(targets: tuple[str, ...]) -> None:
     now = datetime.now(REFRESH_TIMEZONE)
+    refreshed = False
+    wait_seconds = 0
     for target in targets:
+        last = st.session_state.refresh_times.get(target)
+        if last is not None:
+            elapsed = (now - last).total_seconds()
+            if elapsed < REFRESH_MIN_INTERVAL_SECONDS:
+                wait_seconds = max(wait_seconds, math.ceil(REFRESH_MIN_INTERVAL_SECONDS - elapsed))
+                continue
         st.session_state.refresh_times[target] = now
-    st.session_state.refresh_dirty = True
+        refreshed = True
+    if refreshed:
+        st.session_state.refresh_dirty = True
+    elif wait_seconds:
+        st.toast(f"방금 새로고침했습니다. {wait_seconds}초 뒤에 다시 눌러 주세요.")
 
 
 def format_refresh_time(moment: datetime) -> str:
@@ -1545,6 +1707,41 @@ def render_refresh_button(label: str, key: str, targets: tuple[str, ...]) -> Non
 
 def favorite_stop_targets() -> tuple[str, ...]:
     return tuple(stop_refresh_target(stop) for stop in st.session_state.fav_stops)
+
+
+def render_api_status_notice() -> None:
+    status = guard_status()
+    if status["blocked"]:
+        st.error(
+            f"오늘 {', '.join(status['blocked'])} 조회 한도를 모두 사용했습니다. "
+            "이미 불러온 정보만 보여드리며, 한국 시간 자정 이후에 다시 이용할 수 있습니다."
+        )
+    elif status["ratio"] >= USAGE_NOTICE_RATIO:
+        interval = ARRIVAL_BASE_TTL_SECONDS * guard_ttl_multiplier()
+        st.info(
+            f"오늘 호출량이 많아(약 {int(status['ratio'] * 100)}%) "
+            f"도착 정보와 버스 위치는 약 {interval}초 간격으로 갱신됩니다."
+        )
+    if status["paused_seconds"] > 0:
+        st.warning(
+            f"비정상적으로 많은 요청이 감지되어 약 {status['paused_seconds']}초 동안 새 정보 조회를 잠시 멈췄습니다. "
+            "이미 불러온 정보는 계속 보입니다."
+        )
+
+
+def session_throttle_seconds() -> int:
+    now = time.time()
+    state = st.session_state
+    if now < state.throttled_until:
+        return math.ceil(state.throttled_until - now)
+    runs = [moment for moment in state.run_times if now - moment <= SESSION_RUN_WINDOW_SECONDS]
+    runs.append(now)
+    state.run_times = runs
+    if len(runs) > SESSION_RUN_LIMIT:
+        state.throttled_until = now + SESSION_PAUSE_SECONDS
+        state.run_times = []
+        return SESSION_PAUSE_SECONDS
+    return 0
 
 
 GUIDE_COLLAPSE_TOKEN = "__guide__"
@@ -1584,6 +1781,7 @@ def render_home(live: bool, base_url: str) -> None:
     with col_head:
         st.title("부산 버스정보시스템 (Busan BIMS)", anchor=False)
         st.caption("공공데이터 오픈API 활용가이드 v2.0 기준 — 검색·즐겨찾기 홈 화면")
+        render_api_status_notice()
     with col_guide:
         render_usage_guide()
 
@@ -1717,7 +1915,13 @@ def render_stop(live: bool, base_url: str) -> None:
     mode = st.radio("도착정보 조회 기준", [ARRIVAL_BY_STOP_ID, ARRIVAL_BY_ARS], horizontal=True)
 
     arrivals = fetch_stop_arrivals(
-        str(stop["bstopid"]), str(stop["arsno"]), mode, live, base_url, refresh_nonce(stop_refresh_target(stop))
+        str(stop["bstopid"]),
+        str(stop["arsno"]),
+        mode,
+        live,
+        base_url,
+        refresh_nonce(stop_refresh_target(stop)),
+        cache_bucket(ARRIVAL_BASE_TTL_SECONDS),
     )
     if not arrivals:
         st.info("현재 도착 예정 버스 정보가 없습니다.")
@@ -1796,7 +2000,11 @@ def render_route(live: bool, base_url: str) -> None:
     render_refresh_button("실시간 버스 위치 새로고침", "route_refresh", (route_refresh_target(route),))
 
     records = fetch_route_stations_and_buses(
-        str(route["lineid"]), live, base_url, refresh_nonce(route_refresh_target(route))
+        str(route["lineid"]),
+        live,
+        base_url,
+        refresh_nonce(route_refresh_target(route)),
+        cache_bucket(ROUTE_BASE_TTL_SECONDS),
     )
     if not records:
         st.info("조회된 노선 정류소 및 버스 위치 데이터가 없습니다.")
@@ -2007,7 +2215,12 @@ def sync_browser_storage() -> None:
 
 
 def main() -> None:
+    ACTIVE_GUARD["state"] = api_guard_state()
     init_state()
+    wait_seconds = session_throttle_seconds()
+    if wait_seconds:
+        st.warning(f"짧은 시간에 요청이 너무 많아 약 {wait_seconds}초 동안 화면 갱신을 잠시 멈췄습니다. 잠시 후 다시 시도해 주세요.")
+        st.stop()
     inject_css()
 
     live = bool(get_api_key())
