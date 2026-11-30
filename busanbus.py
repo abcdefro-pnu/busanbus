@@ -1530,10 +1530,7 @@ def render_location_controls() -> None:
 def render_sidebar(live: bool) -> None:
     with st.sidebar:
         st.header("화면 이동")
-        choice = st.radio("메뉴", PAGES, index=PAGES.index(st.session_state.page))
-        if choice != st.session_state.page:
-            st.session_state.page = choice
-            st.rerun()
+        st.radio("메뉴", PAGES, key="page")
 
         st.divider()
         render_base_url()
