@@ -170,6 +170,7 @@ def init_state() -> None:
         "selected_route": SAMPLE_ROUTES[0],
         "fav_stops": [],
         "fav_routes": [],
+        "fav_collapsed": set(),
         "hidden_lines": {},
         "hidden_loaded": False,
         "hidden_dirty": False,
@@ -663,6 +664,7 @@ def inject_css() -> None:
             color: #ef4444 !important;
         }
         [class*="st-key-del_"] button,
+        [class*="st-key-fp_toggle_"] button,
         [data-testid="stPopover"] button {
             width: 2.5rem !important;
             min-width: 2.5rem !important;
@@ -670,6 +672,28 @@ def inject_css() -> None:
             min-height: 2.5rem !important;
             padding: 0 !important;
             box-sizing: border-box !important;
+        }
+        [class*="st-key-favpage_"] [data-testid="stHorizontalBlock"] {
+            flex-wrap: nowrap !important;
+            align-items: center !important;
+        }
+        [class*="st-key-favpage_"] [data-testid="stColumn"]:first-child {
+            flex: 1 1 0 !important;
+            min-width: 0 !important;
+        }
+        [class*="st-key-favpage_"] [data-testid="stColumn"]:nth-child(2),
+        [class*="st-key-favpage_"] [data-testid="stColumn"]:nth-child(4) {
+            flex: 0 0 2.5rem !important;
+            width: 2.5rem !important;
+            min-width: 2.5rem !important;
+        }
+        [class*="st-key-favpage_"] [data-testid="stColumn"]:nth-child(3) {
+            flex: 0 0 8rem !important;
+            width: 8rem !important;
+            min-width: 8rem !important;
+        }
+        [class*="st-key-favpage_"] [data-testid="stColumn"]:nth-child(3) button {
+            width: 100% !important;
         }
         [class*="st-key-favrow_"] [data-testid="stHorizontalBlock"] {
             flex-wrap: nowrap !important;
@@ -1396,6 +1420,11 @@ def render_home(live: bool, base_url: str) -> None:
         render_route_results(routes)
 
 
+def toggle_favorite_collapse(bstopid: str) -> None:
+    collapsed: set[str] = st.session_state.fav_collapsed
+    collapsed.symmetric_difference_update({bstopid})
+
+
 def render_favorites(live: bool, base_url: str) -> None:
     st.title("즐겨찾기 정류장")
     stops: list[Record] = st.session_state.fav_stops
@@ -1404,27 +1433,37 @@ def render_favorites(live: bool, base_url: str) -> None:
         return
 
     render_refresh_button("도착 정보 새로고침", "favorites_refresh", favorite_stop_targets())
-    for position, stop in enumerate(list(stops)):
-        col_title, col_detail, col_delete = st.columns([6, 1.4, 1])
-        col_title.subheader(stop["bstopnm"])
-        col_title.caption(f"ARS 번호: {stop['arsno']}")
-        col_detail.button(
-            "상세 보기",
-            key=f"fav_page_open_{stop['bstopid']}",
-            width="stretch",
-            on_click=go_stop,
-            args=(stop,),
-        )
-        col_delete.button(
-            "🗑️",
-            key=f"del_fp_{stop['bstopid']}",
-            help="즐겨찾기 해제",
-            on_click=toggle_favorite,
-            args=(*STOP_FAVORITE, stop),
-        )
-        render_stop_arrivals(stop, live, base_url)
-        if position < len(stops) - 1:
-            st.divider()
+    for stop in list(stops):
+        bstopid = str(stop["bstopid"])
+        is_collapsed = bstopid in st.session_state.fav_collapsed
+        with st.container(border=True):
+            with st.container(key=f"favpage_{bstopid}"):
+                col_title, col_toggle, col_detail, col_delete = st.columns(4)
+                with col_title:
+                    st.subheader(stop["bstopnm"])
+                    st.caption(f"ARS 번호: {stop['arsno']}")
+                col_toggle.button(
+                    ":material/keyboard_arrow_up:" if is_collapsed else ":material/keyboard_arrow_down:",
+                    key=f"fp_toggle_{bstopid}",
+                    help="도착 정보 펼치기" if is_collapsed else "도착 정보 접기",
+                    on_click=toggle_favorite_collapse,
+                    args=(bstopid,),
+                )
+                col_detail.button(
+                    "상세 보기",
+                    key=f"fav_page_open_{bstopid}",
+                    on_click=go_stop,
+                    args=(stop,),
+                )
+                col_delete.button(
+                    "🗑️",
+                    key=f"del_fp_{bstopid}",
+                    help="즐겨찾기 해제",
+                    on_click=toggle_favorite,
+                    args=(*STOP_FAVORITE, stop),
+                )
+            if not is_collapsed:
+                render_stop_arrivals(stop, live, base_url)
 
 
 def render_stop_card(item: Record, stop: Record, index: int) -> None:
