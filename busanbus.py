@@ -2,13 +2,10 @@ from typing import Any
 from urllib.parse import quote
 import xml.etree.ElementTree as ET
 
-import dotenv
 import pandas as pd
 import pydeck as pdk
 import requests
 import streamlit as st
-
-dotenv.load_dotenv()
 
 st.set_page_config(page_title="부산 버스정보시스템 (Busan BIMS v2.0)", layout="wide")
 
@@ -181,7 +178,7 @@ def toggle_fav_route(route: dict[str, Any]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. 인증키(st.secrets["seoulkey"]) 및 Busan BIMS XML API 호출
+# 3. 인증키(st.secrets["busankey"]) 및 Busan BIMS XML API 호출
 # ---------------------------------------------------------------------------
 def get_api_key() -> str:
     try:
@@ -344,6 +341,7 @@ def fetch_route_stations_and_buses(lineid: str, live: bool, base_url: str) -> li
             parsed = []
             for r in raw_rows:
                 lat = pd.to_numeric(r.get("lat"), errors="coerce")
+                # 가이드 v2.0 응답 명세/예제에서 경도(GPS X) 태그명이 'lin'으로 표기됨
                 lon = pd.to_numeric(r.get("lin") or r.get("lon") or r.get("gpsx"), errors="coerce")
                 seq = pd.to_numeric(r.get("bstopidx"), errors="coerce")
                 parsed.append({
