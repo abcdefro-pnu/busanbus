@@ -334,14 +334,26 @@ def fetch_stop_arrivals(bstopid: str, arsno: str, mode: str, live: bool, base_ur
 
 @st.cache_data(ttl=20, show_spinner=False)
 def fetch_route_stations_and_buses(lineid: str, live: bool, base_url: str) -> list[dict[str, Any]]:
-    """3) 노선 정류소 조회 (busInfoByRouteld): 정류소 목록 + 실시간 버스 위치(lat, lin, carno)"""
+    """3) 노선 정류소 조회: 실제 포털 오퍼레이션명(busInfoByRouteId 등)으로 조회"""
     if live and get_api_key() and lineid:
-        try:
-            raw_rows = call_bims_xml("busInfoByRouteld", {"lineid": lineid}, base_url)
+        candidate_ops = ["busInfoByRouteId", "busInfoByRouteld"]
+        raw_rows: list[dict[str, str]] = []
+        last_exc: Exception | None = None
+
+        for op in candidate_ops:
+            try:
+                raw_rows = call_bims_xml(op, {"lineid": lineid}, base_url)
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+
+        if last_exc is not None:
+            st.warning(f"노선 정류소/버스 위치 조회 오류 — 샘플 표시: {last_exc}")
+        elif raw_rows:
             parsed = []
             for r in raw_rows:
                 lat = pd.to_numeric(r.get("lat"), errors="coerce")
-                # 가이드 v2.0 응답 명세/예제에서 경도(GPS X) 태그명이 'lin'으로 표기됨
                 lon = pd.to_numeric(r.get("lin") or r.get("lon") or r.get("gpsx"), errors="coerce")
                 seq = pd.to_numeric(r.get("bstopidx"), errors="coerce")
                 parsed.append({
@@ -360,11 +372,8 @@ def fetch_route_stations_and_buses(lineid: str, live: bool, base_url: str) -> li
                 })
             if parsed:
                 return parsed
-        except Exception as exc:
-            st.warning(f"노선 정류소/버스 위치 조회(busInfoByRouteld) 오류 — 샘플 표시: {exc}")
 
     return SAMPLE_LINE_STATIONS_AND_BUSES.get(str(lineid), [])
-
 
 # ---------------------------------------------------------------------------
 # 4. 화면 렌더링: 홈 / 정류장 / 노선
