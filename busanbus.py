@@ -168,6 +168,8 @@ def init_state() -> None:
         "selected_route": SAMPLE_ROUTES[0],
         "fav_stops": [],
         "fav_routes": [],
+        "stop_group_toggled": set(),
+        "stop_group_limits": {},
         "fav_loaded": False,
         "fav_dirty": False,
         "fav_save_count": 0,
@@ -332,9 +334,21 @@ def substring_distance(pattern: list[int], text: list[int]) -> int:
     return best
 
 
-def collect_stop_names(base_url: str, page_size: int) -> list[str]:
-    names: set[str] = set()
-    seen_ids: set[str] = set()
+def parse_stop_row(row: dict[str, str]) -> Record:
+    lon = pd.to_numeric(row.get("gpsx"), errors="coerce")
+    lat = pd.to_numeric(row.get("gpsy"), errors="coerce")
+    return {
+        "bstopid": row.get("bstopid", ""),
+        "bstopnm": row.get("bstopnm", ""),
+        "arsno": row.get("arsno", "-"),
+        "gpsx": float(lon) if pd.notna(lon) else 129.0756,
+        "gpsy": float(lat) if pd.notna(lat) else 35.1796,
+        "stoptype": row.get("stoptype", "일반"),
+    }
+
+
+def collect_all_stops(base_url: str, page_size: int) -> list[Record]:
+    stops: dict[str, Record] = {}
     for page in range(1, STOP_INDEX_MAX_PAGES + 1):
         try:
             rows = call_bims_xml("busStopList", {"pageNo": page, "numOfRows": page_size}, base_url)
@@ -342,21 +356,19 @@ def collect_stop_names(base_url: str, page_size: int) -> list[str]:
             if page == 1:
                 raise
             break
-        fresh = [row for row in rows if row.get("bstopid") and row["bstopid"] not in seen_ids]
+        fresh = [row for row in rows if row.get("bstopid") and row["bstopid"] not in stops]
         if not fresh:
             break
         for row in fresh:
-            seen_ids.add(row["bstopid"])
-            names.add(row.get("bstopnm", "").strip())
-    names.discard("")
-    return sorted(names)
+            stops[row["bstopid"]] = parse_stop_row(row)
+    return list(stops.values())
 
 
-def load_all_stop_names(base_url: str) -> list[str]:
+def load_all_stops(base_url: str) -> list[Record]:
     last_error: Exception | None = None
     for page_size in STOP_INDEX_PAGE_SIZES:
         try:
-            return collect_stop_names(base_url, page_size)
+            return collect_all_stops(base_url, page_size)
         except Exception as exc:
             last_error = exc
     raise last_error if last_error else RuntimeError("정류소 목록을 불러오지 못했습니다.")
@@ -367,23 +379,36 @@ def index_failure_log() -> dict[str, float]:
     return {"last_failure": 0.0}
 
 
-@st.cache_resource(ttl=86400, show_spinner="정류장 이름 목록을 불러오는 중입니다.")
-def build_stop_name_index(live: bool, base_url: str) -> list[tuple[str, list[int]]]:
+@st.cache_resource(ttl=86400, show_spinner="전체 정류장 목록을 불러오는 중입니다.")
+def build_all_stops(live: bool, base_url: str) -> list[Record]:
     if live and get_api_key():
-        names = load_all_stop_names(base_url)
+        stops = load_all_stops(base_url)
     else:
-        names = sorted({stop["bstopnm"] for stop in SAMPLE_STOPS})
-    return [(name, to_jamo(re.sub(r"\s+", "", name).lower())) for name in names]
+        stops = list(SAMPLE_STOPS)
+    return sorted(stops, key=lambda stop: (str(stop["bstopnm"]), str(stop["arsno"])))
 
 
-def get_stop_name_index(live: bool, base_url: str) -> list[tuple[str, list[int]]]:
+def get_all_stops(live: bool, base_url: str) -> list[Record]:
     failure_log = index_failure_log()
     if time.time() - failure_log["last_failure"] < STOP_INDEX_RETRY_SECONDS:
         return []
     try:
-        return build_stop_name_index(live, base_url)
+        return build_all_stops(live, base_url)
     except Exception:
         failure_log["last_failure"] = time.time()
+        return []
+
+
+@st.cache_resource(ttl=86400, show_spinner=False)
+def build_stop_name_index(live: bool, base_url: str) -> list[tuple[str, list[int]]]:
+    names = sorted({str(stop["bstopnm"]).strip() for stop in get_all_stops(live, base_url)} - {""})
+    return [(name, to_jamo(re.sub(r"\s+", "", name).lower())) for name in names]
+
+
+def get_stop_name_index(live: bool, base_url: str) -> list[tuple[str, list[int]]]:
+    try:
+        return build_stop_name_index(live, base_url)
+    except Exception:
         return []
 
 
@@ -985,31 +1010,117 @@ def render_favorite_route_buttons() -> None:
         )
 
 
-def render_stop_results(stops: list[Record], live: bool, base_url: str) -> None:
+STOP_GROUP_ORDER = ("ㄱ", "ㄴ", "ㄷ", "ㄹ", "ㅁ", "ㅂ", "ㅅ", "ㅇ", "ㅈ", "ㅊ", "ㅋ", "ㅌ", "ㅍ", "ㅎ", "숫자", "영문", "기타")
+CHOSEONG_LIST = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ"
+CHOSEONG_MERGE = {"ㄲ": "ㄱ", "ㄸ": "ㄷ", "ㅃ": "ㅂ", "ㅆ": "ㅅ", "ㅉ": "ㅈ"}
+STOP_FLAT_LIST_LIMIT = 20
+STOP_GROUP_AUTO_EXPAND_LIMIT = 100
+STOP_GROUP_PAGE_SIZE = 100
+
+
+def stop_group_name(stop: Record) -> str:
+    name = str(stop.get("bstopnm", "")).strip()
+    if not name:
+        return "기타"
+    first = name[0]
+    code = ord(first)
+    if 0xAC00 <= code <= 0xD7A3:
+        initial = CHOSEONG_LIST[(code - 0xAC00) // 588]
+        return CHOSEONG_MERGE.get(initial, initial)
+    if first.isdigit():
+        return "숫자"
+    if first.isascii() and first.isalpha():
+        return "영문"
+    return "기타"
+
+
+def group_stops_by_initial(stops: list[Record]) -> list[tuple[str, list[Record]]]:
+    groups: dict[str, list[Record]] = {}
+    for stop in stops:
+        groups.setdefault(stop_group_name(stop), []).append(stop)
+    for members in groups.values():
+        members.sort(key=lambda stop: (str(stop["bstopnm"]), str(stop["arsno"])))
+    return [(name, groups[name]) for name in STOP_GROUP_ORDER if name in groups]
+
+
+def search_stops(query: str, live: bool, base_url: str) -> list[Record]:
+    all_stops = get_all_stops(live, base_url)
+    if not all_stops:
+        return fetch_stops(query, live, base_url)
+    keyword = re.sub(r"\s+", "", query).lower()
+    if not keyword:
+        return all_stops
+    return [
+        stop for stop in all_stops
+        if keyword in re.sub(r"\s+", "", str(stop["bstopnm"])).lower()
+        or (keyword.isdigit() and str(stop["arsno"]).startswith(keyword))
+    ]
+
+
+def toggle_stop_group(token: str) -> None:
+    toggled: set[str] = st.session_state.stop_group_toggled
+    toggled.symmetric_difference_update({token})
+
+
+def show_more_stops(token: str) -> None:
+    limits: dict[str, int] = st.session_state.stop_group_limits
+    limits[token] = limits.get(token, STOP_GROUP_PAGE_SIZE) + STOP_GROUP_PAGE_SIZE
+
+
+def render_stop_item(stop: Record, lines: list[str]) -> None:
+    label = f"{stop['bstopnm']} [ARS {stop['arsno']}]"
+    if lines:
+        label += f" ({', '.join(f'{line}번' for line in lines)})"
+    col_open, col_star = st.columns([5, 1])
+    col_open.button(
+        label,
+        key=f"open_s_{stop['bstopid']}",
+        width="stretch",
+        on_click=go_stop,
+        args=(stop,),
+    )
+    col_star.button(
+        "★" if is_favorite(*STOP_FAVORITE, stop) else "☆",
+        key=f"star_s_{stop['bstopid']}",
+        on_click=toggle_favorite,
+        args=(*STOP_FAVORITE, stop),
+    )
+
+
+def render_stop_results(stops: list[Record], live: bool, base_url: str, query: str) -> None:
     st.subheader("정류장 검색 (busStopList)")
     if not stops:
         st.caption("정류장 검색 결과가 없습니다.")
         return
-    lines_by_stop = get_stop_lines_map(stops, live, base_url)
-    for stop in stops:
-        label = f"{stop['bstopnm']} [ARS {stop['arsno']}]"
-        lines = lines_by_stop.get(str(stop["bstopid"]), [])
-        if lines:
-            label += f" ({', '.join(f'{line}번' for line in lines)})"
-        col_open, col_star = st.columns([5, 1])
-        col_open.button(
-            label,
-            key=f"open_s_{stop['bstopid']}",
+    if len(stops) <= STOP_FLAT_LIST_LIMIT:
+        lines_by_stop = get_stop_lines_map(stops, live, base_url)
+        for stop in stops:
+            render_stop_item(stop, lines_by_stop.get(str(stop["bstopid"]), []))
+        return
+    st.caption(f"총 {len(stops):,}개 정류장 (초성별)")
+    default_open = len(stops) <= STOP_GROUP_AUTO_EXPAND_LIMIT
+    for name, members in group_stops_by_initial(stops):
+        token = f"{query.strip()}|{name}"
+        is_open = default_open != (token in st.session_state.stop_group_toggled)
+        st.button(
+            f"{'▼' if is_open else '▶'} {name} ({len(members):,}건)",
+            key=f"stop_group_{token}",
             width="stretch",
-            on_click=go_stop,
-            args=(stop,),
+            on_click=toggle_stop_group,
+            args=(token,),
         )
-        col_star.button(
-            "★" if is_favorite(*STOP_FAVORITE, stop) else "☆",
-            key=f"star_s_{stop['bstopid']}",
-            on_click=toggle_favorite,
-            args=(*STOP_FAVORITE, stop),
-        )
+        if not is_open:
+            continue
+        limit = st.session_state.stop_group_limits.get(token, STOP_GROUP_PAGE_SIZE)
+        for stop in members[:limit]:
+            render_stop_item(stop, [])
+        if len(members) > limit:
+            st.button(
+                f"더 보기 ({limit:,}/{len(members):,})",
+                key=f"stop_more_{token}",
+                on_click=show_more_stops,
+                args=(token,),
+            )
 
 
 ROUTE_GROUP_ORDER = ("일반버스", "급행버스", "마을버스")
@@ -1110,13 +1221,13 @@ def render_home(live: bool, base_url: str) -> None:
         key="home_query",
         placeholder="예: 부산시청, 13708, 179, 1010",
     )
-    stops = fetch_stops(query, live, base_url)
+    stops = search_stops(query, live, base_url)
     routes = fetch_routes(normalize_route_query(query), live, base_url)
     render_search_suggestions(query, stops, routes, live, base_url)
 
     col_stop_results, col_route_results = st.columns(2)
     with col_stop_results:
-        render_stop_results(stops, live, base_url)
+        render_stop_results(stops, live, base_url, query)
     with col_route_results:
         render_route_results(routes)
 
