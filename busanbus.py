@@ -32,8 +32,8 @@ PAGE_ROUTE = "노선"
 PAGE_FAVORITES = "즐겨찾기 정류장"
 PAGES = [PAGE_HOME, PAGE_STOP, PAGE_ROUTE, PAGE_FAVORITES]
 
-ARRIVAL_BY_STOP_ID = "정류장ID(stopArrByBstopid)"
-ARRIVAL_BY_ARS = "ARS번호(bitArrByArsno)"
+ARRIVAL_BY_STOP_ID = "정류장 ID"
+ARRIVAL_BY_ARS = "ARS 번호"
 
 FAVORITES_STORAGE_KEY = "busanbus_favorites_v1"
 STOP_FAVORITE = ("fav_stops", "bstopid")
@@ -494,7 +494,7 @@ def fetch_stops(query: str, live: bool, base_url: str) -> list[Record]:
             if parsed:
                 return parsed
         except Exception as exc:
-            st.warning(f"정류소정보 조회(busStopList) 오류 — 샘플 표시: {exc}")
+            st.warning(f"정류소정보 조회 오류 — 샘플 표시: {exc}")
 
     if not keyword:
         return SAMPLE_STOPS
@@ -530,7 +530,7 @@ def fetch_routes(query: str, live: bool, base_url: str) -> list[Record]:
             if parsed:
                 return parsed
         except Exception as exc:
-            st.warning(f"노선정보 조회(busInfo) 오류 — 샘플 표시: {exc}")
+            st.warning(f"노선정보 조회 오류 — 샘플 표시: {exc}")
 
     if not keyword:
         return SAMPLE_ROUTES
@@ -1114,7 +1114,7 @@ def render_stop_item(stop: Record, lines: list[str]) -> None:
 
 
 def render_stop_results(stops: list[Record], live: bool, base_url: str, query: str) -> None:
-    st.subheader("정류장 검색 (busStopList)")
+    st.subheader("정류장 검색")
     if not stops:
         st.caption("정류장 검색 결과가 없습니다.")
         return
@@ -1189,7 +1189,7 @@ def render_route_item(route: Record) -> None:
 
 
 def render_route_results(routes: list[Record]) -> None:
-    st.subheader("노선 검색 (busInfo)")
+    st.subheader("노선 검색")
     if not routes:
         st.caption("노선 검색 결과가 없습니다.")
         return
@@ -1398,7 +1398,7 @@ def render_stop(live: bool, base_url: str) -> None:
 
     col_mode, col_refresh = st.columns([3, 1])
     with col_mode:
-        mode = st.selectbox("도착정보 조회 오퍼레이션 선택", [ARRIVAL_BY_STOP_ID, ARRIVAL_BY_ARS])
+        mode = st.radio("도착정보 조회 기준", [ARRIVAL_BY_STOP_ID, ARRIVAL_BY_ARS], horizontal=True)
     with col_refresh:
         st.write("")
         render_refresh_button("도착 정보 새로고침", "stop_refresh", (stop_refresh_target(stop),), stacked=True)
@@ -1490,7 +1490,7 @@ def render_route(live: bool, base_url: str) -> None:
     my_loc = st.session_state.get("my_loc")
     focus_me = bool(my_loc) and st.session_state.get("focus_me", False)
 
-    st.subheader("실시간 운행 버스 위치 지도 (busInfoByRouteld)")
+    st.subheader("실시간 운행 버스 위치 지도")
     view = build_view_state(df_coords, df_buses, my_loc, focus_me)
     if view is None:
         st.info("지도에 표시할 좌표 데이터가 없습니다.")
