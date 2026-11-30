@@ -171,6 +171,9 @@ def init_state() -> None:
         "fav_stops": [],
         "fav_routes": [],
         "refresh_times": {},
+        "refresh_loaded": False,
+        "refresh_dirty": False,
+        "refresh_save_count": 0,
         "stop_group_toggled": set(),
         "stop_group_limits": {},
         "fav_loaded": False,
@@ -540,7 +543,7 @@ def fetch_routes(query: str, live: bool, base_url: str) -> list[Record]:
 
 
 @st.cache_data(ttl=20, show_spinner=False)
-def fetch_stop_arrivals(bstopid: str, arsno: str, mode: str, live: bool, base_url: str) -> list[Record]:
+def fetch_stop_arrivals(bstopid: str, arsno: str, mode: str, live: bool, base_url: str, nonce: int = 0) -> list[Record]:
     if live and get_api_key():
         try:
             rows = request_arrivals(bstopid, arsno, mode, base_url)
@@ -607,7 +610,7 @@ def get_stop_lines_map(stops: list[Record], live: bool, base_url: str) -> dict[s
 
 
 @st.cache_data(ttl=20, show_spinner=False)
-def fetch_route_stations_and_buses(lineid: str, live: bool, base_url: str) -> list[Record]:
+def fetch_route_stations_and_buses(lineid: str, live: bool, base_url: str, nonce: int = 0) -> list[Record]:
     if live and get_api_key() and lineid:
         rows: list[dict[str, str]] = []
         last_error: Exception | None = None
@@ -707,7 +710,9 @@ def render_arrival_lines(arrivals: list[Record]) -> None:
 
 
 def render_stop_arrivals(stop: Record, live: bool, base_url: str) -> None:
-    arrivals = fetch_stop_arrivals(str(stop["bstopid"]), str(stop["arsno"]), ARRIVAL_BY_STOP_ID, live, base_url)
+    arrivals = fetch_stop_arrivals(
+        str(stop["bstopid"]), str(stop["arsno"]), ARRIVAL_BY_STOP_ID, live, base_url, refresh_nonce(stop_refresh_target(stop))
+    )
     if arrivals:
         render_arrival_lines(arrivals)
     else:
@@ -1224,39 +1229,56 @@ def render_search_suggestions(
 
 
 REFRESH_TIMEZONE = ZoneInfo("Asia/Seoul")
-REFRESH_ARRIVALS = "arrivals"
-REFRESH_ROUTE = "route"
+REFRESH_STORAGE_KEY = "busanbus_refresh_v1"
+REFRESH_MAX_SAVED = 200
 
 
-def refresh_cache(scope: str) -> None:
-    if scope == REFRESH_ROUTE:
-        fetch_route_stations_and_buses.clear()
-    else:
-        fetch_stop_arrivals.clear()
-    st.session_state.refresh_times[scope] = datetime.now(REFRESH_TIMEZONE)
+def stop_refresh_target(stop: Record) -> str:
+    return f"stop:{stop['bstopid']}"
+
+
+def route_refresh_target(route: Record) -> str:
+    return f"route:{route['lineid']}"
+
+
+def refresh_nonce(target: str) -> int:
+    moment = st.session_state.refresh_times.get(target)
+    return int(moment.timestamp() * 1000) if moment else 0
+
+
+def refresh_targets(targets: tuple[str, ...]) -> None:
+    now = datetime.now(REFRESH_TIMEZONE)
+    for target in targets:
+        st.session_state.refresh_times[target] = now
+    st.session_state.refresh_dirty = True
 
 
 def format_refresh_time(moment: datetime) -> str:
-    period = "오전" if moment.hour < 12 else "오후"
-    hour = moment.hour % 12 or 12
-    return f"{period} {hour}:{moment.minute:02d}분에 새로고침함"
+    local = moment.astimezone(REFRESH_TIMEZONE)
+    period = "오전" if local.hour < 12 else "오후"
+    hour = local.hour % 12 or 12
+    return f"{period} {hour}:{local.minute:02d}분에 새로고침함"
 
 
-def render_refresh_caption(scope: str) -> None:
-    moment = st.session_state.refresh_times.get(scope)
-    if moment:
-        st.caption(format_refresh_time(moment))
+def render_refresh_caption(targets: tuple[str, ...]) -> None:
+    moments = [st.session_state.refresh_times[t] for t in targets if t in st.session_state.refresh_times]
+    if moments:
+        st.caption(format_refresh_time(max(moments)))
 
 
-def render_refresh_button(label: str, key: str, scope: str, stacked: bool = False) -> None:
+def render_refresh_button(label: str, key: str, targets: tuple[str, ...], stacked: bool = False) -> None:
     if stacked:
-        st.button(label, key=key, width="stretch", on_click=refresh_cache, args=(scope,))
-        render_refresh_caption(scope)
+        st.button(label, key=key, width="stretch", on_click=refresh_targets, args=(targets,))
+        render_refresh_caption(targets)
         return
     col_button, col_time = st.columns([1, 2], vertical_alignment="center")
-    col_button.button(label, key=key, width="stretch", on_click=refresh_cache, args=(scope,))
+    col_button.button(label, key=key, width="stretch", on_click=refresh_targets, args=(targets,))
     with col_time:
-        render_refresh_caption(scope)
+        render_refresh_caption(targets)
+
+
+def favorite_stop_targets() -> tuple[str, ...]:
+    return tuple(stop_refresh_target(stop) for stop in st.session_state.fav_stops)
 
 
 def render_home(live: bool, base_url: str) -> None:
@@ -1264,7 +1286,7 @@ def render_home(live: bool, base_url: str) -> None:
     st.caption("공공데이터 오픈API 활용가이드 v2.0 기준 — 검색·즐겨찾기 홈 화면")
 
     st.subheader("즐겨찾기")
-    render_refresh_button("도착 정보 새로고침", "home_refresh", REFRESH_ARRIVALS)
+    render_refresh_button("도착 정보 새로고침", "home_refresh", favorite_stop_targets())
     col_stops, col_routes = st.columns(2)
     with col_stops:
         st.markdown("**즐겨찾기 정류장**")
@@ -1297,7 +1319,7 @@ def render_favorites(live: bool, base_url: str) -> None:
         render_empty_state("즐겨찾기한 정류장이 없습니다.", large=True)
         return
 
-    render_refresh_button("도착 정보 새로고침", "favorites_refresh", REFRESH_ARRIVALS)
+    render_refresh_button("도착 정보 새로고침", "favorites_refresh", favorite_stop_targets())
     for position, stop in enumerate(list(stops)):
         col_title, col_detail, col_delete = st.columns([6, 1.4, 1])
         col_title.subheader(stop["bstopnm"])
@@ -1378,9 +1400,11 @@ def render_stop(live: bool, base_url: str) -> None:
         mode = st.selectbox("도착정보 조회 오퍼레이션 선택", [ARRIVAL_BY_STOP_ID, ARRIVAL_BY_ARS])
     with col_refresh:
         st.write("")
-        render_refresh_button("도착 정보 새로고침", "stop_refresh", REFRESH_ARRIVALS, stacked=True)
+        render_refresh_button("도착 정보 새로고침", "stop_refresh", (stop_refresh_target(stop),), stacked=True)
 
-    arrivals = fetch_stop_arrivals(str(stop["bstopid"]), str(stop["arsno"]), mode, live, base_url)
+    arrivals = fetch_stop_arrivals(
+        str(stop["bstopid"]), str(stop["arsno"]), mode, live, base_url, refresh_nonce(stop_refresh_target(stop))
+    )
     if not arrivals:
         st.info("현재 도착 예정 버스 정보가 없습니다.")
         return
@@ -1452,9 +1476,11 @@ def render_route(live: bool, base_url: str) -> None:
             args=(*ROUTE_FAVORITE, route),
         )
 
-    render_refresh_button("실시간 버스 위치 새로고침", "route_refresh", REFRESH_ROUTE)
+    render_refresh_button("실시간 버스 위치 새로고침", "route_refresh", (route_refresh_target(route),))
 
-    records = fetch_route_stations_and_buses(str(route["lineid"]), live, base_url)
+    records = fetch_route_stations_and_buses(
+        str(route["lineid"]), live, base_url, refresh_nonce(route_refresh_target(route))
+    )
     if not records:
         st.info("조회된 노선 정류소 및 버스 위치 데이터가 없습니다.")
         return
@@ -1540,40 +1566,82 @@ def parse_stored_favorites(raw: Any) -> tuple[list[Record], list[Record]] | None
     return stops, routes
 
 
-def sync_favorites_storage() -> None:
+def parse_stored_refresh_times(raw: Any) -> dict[str, datetime] | None:
+    data = raw
+    for _ in range(3):
+        if isinstance(data, (str, bytes)):
+            try:
+                data = json.loads(data)
+            except ValueError:
+                return None
+    if not isinstance(data, dict):
+        return None
+    times: dict[str, datetime] = {}
+    for target, value in data.items():
+        try:
+            moment = datetime.fromisoformat(str(value))
+        except ValueError:
+            continue
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=REFRESH_TIMEZONE)
+        times[str(target)] = moment
+    return times
+
+
+def sync_browser_storage() -> None:
     storage = LocalStorage()
+    reload_needed = False
+
     if st.session_state.fav_dirty:
         payload = json.dumps(
             {"stops": st.session_state.fav_stops, "routes": st.session_state.fav_routes},
             ensure_ascii=False,
         )
         st.session_state.fav_save_count += 1
-        storage.setItem(
-            FAVORITES_STORAGE_KEY,
-            payload,
-            key=f"fav_save_{st.session_state.fav_save_count}",
-        )
+        storage.setItem(FAVORITES_STORAGE_KEY, payload, key=f"fav_save_{st.session_state.fav_save_count}")
         st.session_state.fav_dirty = False
         st.session_state.fav_loaded = True
-        return
-    if st.session_state.fav_loaded:
-        return
-    try:
-        stored = storage.getItem(FAVORITES_STORAGE_KEY)
-    except Exception:
-        return
-    if stored is None:
-        return
-    parsed = parse_stored_favorites(stored)
-    st.session_state.fav_loaded = True
-    if parsed is not None:
-        st.session_state.fav_stops, st.session_state.fav_routes = parsed
+    elif not st.session_state.fav_loaded:
+        try:
+            stored = storage.getItem(FAVORITES_STORAGE_KEY)
+        except Exception:
+            stored = None
+        if stored is not None:
+            parsed = parse_stored_favorites(stored)
+            st.session_state.fav_loaded = True
+            if parsed is not None:
+                st.session_state.fav_stops, st.session_state.fav_routes = parsed
+                reload_needed = True
+
+    if st.session_state.refresh_dirty:
+        newest = sorted(st.session_state.refresh_times.items(), key=lambda item: item[1], reverse=True)
+        payload = json.dumps(
+            {target: moment.isoformat() for target, moment in newest[:REFRESH_MAX_SAVED]},
+            ensure_ascii=False,
+        )
+        st.session_state.refresh_save_count += 1
+        storage.setItem(REFRESH_STORAGE_KEY, payload, key=f"refresh_save_{st.session_state.refresh_save_count}")
+        st.session_state.refresh_dirty = False
+        st.session_state.refresh_loaded = True
+    elif not st.session_state.refresh_loaded:
+        try:
+            stored = storage.getItem(REFRESH_STORAGE_KEY)
+        except Exception:
+            stored = None
+        if stored is not None:
+            parsed_times = parse_stored_refresh_times(stored)
+            st.session_state.refresh_loaded = True
+            if parsed_times is not None:
+                st.session_state.refresh_times = {**parsed_times, **st.session_state.refresh_times}
+                reload_needed = True
+
+    if reload_needed:
         st.rerun()
 
 
 def main() -> None:
     init_state()
-    sync_favorites_storage()
+    sync_browser_storage()
     inject_css()
 
     live = bool(get_api_key())
