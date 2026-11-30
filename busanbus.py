@@ -1012,29 +1012,54 @@ def render_stop_results(stops: list[Record], live: bool, base_url: str) -> None:
         )
 
 
+ROUTE_GROUP_ORDER = ("일반버스", "급행버스", "마을버스")
+ROUTE_GROUP_AUTO_EXPAND_LIMIT = 12
+
+
+def route_group_name(route: Record) -> str:
+    bustype = str(route.get("bustype", "")).strip()
+    return bustype or "일반버스"
+
+
+def group_routes_by_type(routes: list[Record]) -> list[tuple[str, list[Record]]]:
+    groups: dict[str, list[Record]] = {}
+    for route in routes:
+        groups.setdefault(route_group_name(route), []).append(route)
+    ordered = [name for name in ROUTE_GROUP_ORDER if name in groups]
+    ordered += sorted(name for name in groups if name not in ROUTE_GROUP_ORDER)
+    return [(name, groups[name]) for name in ordered]
+
+
+def render_route_item(route: Record) -> None:
+    label = f"{route['buslinenum']}번"
+    if route.get("startpoint") or route.get("endpoint"):
+        label += f" — {route.get('startpoint', '')} → {route.get('endpoint', '')}"
+    col_open, col_star = st.columns([5, 1])
+    col_open.button(
+        label,
+        key=f"open_r_{route['lineid']}",
+        width="stretch",
+        on_click=go_route,
+        args=(route,),
+    )
+    col_star.button(
+        "★" if is_favorite(*ROUTE_FAVORITE, route) else "☆",
+        key=f"star_r_{route['lineid']}",
+        on_click=toggle_favorite,
+        args=(*ROUTE_FAVORITE, route),
+    )
+
+
 def render_route_results(routes: list[Record]) -> None:
     st.subheader("노선 검색 (busInfo)")
     if not routes:
         st.caption("노선 검색 결과가 없습니다.")
         return
-    for route in routes:
-        label = f"{route['buslinenum']}번 ({route.get('bustype', '')})"
-        if route.get("startpoint") or route.get("endpoint"):
-            label += f" — {route.get('startpoint', '')} → {route.get('endpoint', '')}"
-        col_open, col_star = st.columns([5, 1])
-        col_open.button(
-            label,
-            key=f"open_r_{route['lineid']}",
-            width="stretch",
-            on_click=go_route,
-            args=(route,),
-        )
-        col_star.button(
-            "★" if is_favorite(*ROUTE_FAVORITE, route) else "☆",
-            key=f"star_r_{route['lineid']}",
-            on_click=toggle_favorite,
-            args=(*ROUTE_FAVORITE, route),
-        )
+    expand_all = len(routes) <= ROUTE_GROUP_AUTO_EXPAND_LIMIT
+    for name, group in group_routes_by_type(routes):
+        with st.expander(f"{name} ({len(group)}건)", expanded=expand_all):
+            for route in group:
+                render_route_item(route)
 
 
 def render_search_suggestions(
