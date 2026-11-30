@@ -1,0 +1,7 @@
+streamlit-geolocation
+streamlit
+streamlit-geolocation
+requests
+pandas
+pydeck
+Pillow
