@@ -1355,14 +1355,9 @@ def render_refresh_caption(targets: tuple[str, ...]) -> None:
         st.caption(format_refresh_time(max(moments)))
 
 
-def render_refresh_button(label: str, key: str, targets: tuple[str, ...], stacked: bool = False) -> None:
-    if stacked:
+def render_refresh_button(label: str, key: str, targets: tuple[str, ...]) -> None:
+    with st.container(horizontal=True, vertical_alignment="center", gap="small"):
         st.button(label, key=key, on_click=refresh_targets, args=(targets,))
-        render_refresh_caption(targets)
-        return
-    col_button, col_time = st.columns([1, 2], vertical_alignment="center")
-    col_button.button(label, key=key, on_click=refresh_targets, args=(targets,))
-    with col_time:
         render_refresh_caption(targets)
 
 
@@ -1484,12 +1479,8 @@ def render_stop(live: bool, base_url: str) -> None:
             args=(*STOP_FAVORITE, stop),
         )
 
-    col_refresh, col_mode = st.columns([1, 2])
-    with col_refresh:
-        st.write("")
-        render_refresh_button("도착 정보 새로고침", "stop_refresh", (stop_refresh_target(stop),), stacked=True)
-    with col_mode:
-        mode = st.radio("도착정보 조회 기준", [ARRIVAL_BY_STOP_ID, ARRIVAL_BY_ARS], horizontal=True)
+    render_refresh_button("도착 정보 새로고침", "stop_refresh", (stop_refresh_target(stop),))
+    mode = st.radio("도착정보 조회 기준", [ARRIVAL_BY_STOP_ID, ARRIVAL_BY_ARS], horizontal=True)
 
     arrivals = fetch_stop_arrivals(
         str(stop["bstopid"]), str(stop["arsno"]), mode, live, base_url, refresh_nonce(stop_refresh_target(stop))
@@ -1766,12 +1757,12 @@ def sync_browser_storage() -> None:
 
 def main() -> None:
     init_state()
-    sync_browser_storage()
     inject_css()
 
     live = bool(get_api_key())
     render_sidebar(live)
     PAGE_RENDERERS[st.session_state.page](live, DEFAULT_BASE_URL)
+    sync_browser_storage()
 
 
 if __name__ == "__main__":
