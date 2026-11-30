@@ -631,7 +631,7 @@ def fetch_route_stations_and_buses(lineid: str, live: bool, base_url: str, nonce
         elif rows:
             parsed: list[Record] = []
             for row in rows:
-                lat = pd.to_numeric(row.get("lat"), errors="coerce")
+                lat = pd.to_numeric(row.get("lat") or row.get("gpsy"), errors="coerce")
                 lon = pd.to_numeric(row.get("lin") or row.get("lon") or row.get("gpsx"), errors="coerce")
                 seq = pd.to_numeric(row.get("bstopidx"), errors="coerce")
                 parsed.append({
@@ -1582,6 +1582,7 @@ def render_route(live: bool, base_url: str) -> None:
     view = build_view_state(df_coords, df_buses, my_loc, focus_me)
     if view is None:
         st.info("지도에 표시할 좌표 데이터가 없습니다.")
+        st.caption("심야 및 새벽 시간대에는 지도 정보가 제공되지 않을 수 있습니다.")
     else:
         st.pydeck_chart(
             pdk.Deck(
