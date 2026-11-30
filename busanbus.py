@@ -1,0 +1,643 @@
+from typing import Any
+from urllib.parse import quote
+import xml.etree.ElementTree as ET
+
+import dotenv
+import pandas as pd
+import pydeck as pdk
+import requests
+import streamlit as st
+
+dotenv.load_dotenv()
+
+st.set_page_config(page_title="부산 버스정보시스템 (Busan BIMS v2.0)", layout="wide")
+
+DEFAULT_BASE_URL = "http://apis.data.go.kr/6260000/Busan BIMS"
+
+# ---------------------------------------------------------------------------
+# 1. 폴백/테스트용 샘플 데이터 (활용가이드 v2.0 필드 구조 기준)
+# ---------------------------------------------------------------------------
+SAMPLE_STOPS = [
+    {"bstopid": "505780000", "bstopnm": "부산시청", "arsno": "13708", "gpsx": 129.07691415917, "gpsy": 35.179937855685, "stoptype": "일반"},
+    {"bstopid": "175090301", "bstopnm": "부곡4동주민센터(온천장역)", "arsno": "11106", "gpsx": 129.0886784, "gpsy": 35.2207808, "stoptype": "일반"},
+    {"bstopid": "192120101", "bstopnm": "서면역", "arsno": "05501", "gpsx": 129.0591, "gpsy": 35.1578, "stoptype": "일반"},
+]
+
+SAMPLE_ROUTES = [
+    {
+        "lineid": "5200179000",
+        "buslinenum": "179",
+        "bustype": "일반버스",
+        "startpoint": "회동동",
+        "endpoint": "국제백양",
+        "firsttime": "04:55",
+        "endtime": "23:05",
+        "headway": "5-6",
+    },
+    {
+        "lineid": "5201010000",
+        "buslinenum": "1010",
+        "bustype": "급행버스",
+        "startpoint": "기장군",
+        "endpoint": "서면",
+        "firsttime": "05:00",
+        "endtime": "22:50",
+        "headway": "10-15",
+    },
+]
+
+SAMPLE_ARRIVALS_BY_STOP: dict[str, list[dict[str, Any]]] = {
+    "505780000": [
+        {
+            "lineid": "5201010000",
+            "lineno": "1010",
+            "bustype": "급행버스",
+            "nodenm": "부산시청",
+            "bstopidx": "53",
+            "carno1": "5217",
+            "min1": "5",
+            "station1": "2",
+            "lowplate1": "0",
+            "seat1": "-1",
+            "carno2": "5201",
+            "min2": "운행대기",
+            "station2": "5",
+            "lowplate2": "0",
+            "seat2": "-1",
+        },
+        {
+            "lineid": "5200179000",
+            "lineno": "179",
+            "bustype": "일반버스",
+            "nodenm": "부산시청",
+            "bstopidx": "28",
+            "carno1": "2938",
+            "min1": "3",
+            "station1": "1",
+            "lowplate1": "1",
+            "seat1": "-1",
+            "carno2": "2775",
+            "min2": "8",
+            "station2": "4",
+            "lowplate2": "0",
+            "seat2": "-1",
+        },
+    ],
+    "175090301": [
+        {
+            "lineid": "5200179000",
+            "lineno": "179",
+            "bustype": "일반버스",
+            "nodenm": "부곡4동주민센터(온천장역)",
+            "bstopidx": "14",
+            "carno1": "2758",
+            "min1": "2",
+            "station1": "1",
+            "lowplate1": "1",
+            "seat1": "-1",
+            "carno2": "2810",
+            "min2": "7",
+            "station2": "3",
+            "lowplate2": "0",
+            "seat2": "-1",
+        }
+    ],
+    "192120101": [
+        {
+            "lineid": "5201010000",
+            "lineno": "1010",
+            "bustype": "급행버스",
+            "nodenm": "서면역",
+            "bstopidx": "31",
+            "carno1": "5217",
+            "min1": "6",
+            "station1": "3",
+            "lowplate1": "0",
+            "seat1": "-1",
+            "carno2": "",
+            "min2": "",
+            "station2": "",
+            "lowplate2": "",
+            "seat2": "",
+        }
+    ],
+}
+
+SAMPLE_LINE_STATIONS_AND_BUSES: dict[str, list[dict[str, Any]]] = {
+    "5200179000": [
+        {"bstopidx": 14, "bstopnm": "부곡4동주민센터(온천장역)", "arsno": "11106", "nodeid": "175090301", "nodekn": "3", "rpoint": "0", "lat": 35.2207808, "lon": 129.0886784, "carno": "70자2758", "direction": "1", "gpsym": "174503", "lowplate": "1"},
+        {"bstopidx": 28, "bstopnm": "부산시청", "arsno": "13708", "nodeid": "505780000", "nodekn": "3", "rpoint": "0", "lat": 35.179937855685, "lon": 129.07691415917, "carno": "", "direction": "", "gpsym": "", "lowplate": ""},
+        {"bstopidx": 35, "bstopnm": "서면역", "arsno": "05501", "nodeid": "192120101", "nodekn": "3", "rpoint": "0", "lat": 35.1578, "lon": 129.0591, "carno": "70자2938", "direction": "1", "gpsym": "174510", "lowplate": "1"},
+    ],
+    "5201010000": [
+        {"bstopidx": 31, "bstopnm": "서면역", "arsno": "05501", "nodeid": "192120101", "nodekn": "3", "rpoint": "0", "lat": 35.1578, "lon": 129.0591, "carno": "", "direction": "", "gpsym": "", "lowplate": ""},
+        {"bstopidx": 53, "bstopnm": "부산시청", "arsno": "13708", "nodeid": "505780000", "nodekn": "3", "rpoint": "0", "lat": 35.179937855685, "lon": 129.07691415917, "carno": "74사5217", "direction": "1", "gpsym": "174515", "lowplate": "0"},
+    ],
+}
+
+
+# ---------------------------------------------------------------------------
+# 2. 세션 상태 및 이동 헬퍼
+# ---------------------------------------------------------------------------
+def init_state() -> None:
+    defaults: dict[str, Any] = {
+        "page": "홈",
+        "selected_stop": SAMPLE_STOPS[0],
+        "selected_route": SAMPLE_ROUTES[0],
+        "fav_stops": [SAMPLE_STOPS[0]],
+        "fav_routes": [SAMPLE_ROUTES[0]],
+    }
+    for key, val in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = val
+
+
+def go_stop(stop: dict[str, Any]) -> None:
+    st.session_state.selected_stop = stop
+    st.session_state.page = "정류장"
+
+
+def go_route(route: dict[str, Any]) -> None:
+    st.session_state.selected_route = route
+    st.session_state.page = "노선"
+
+
+def toggle_fav_stop(stop: dict[str, Any]) -> None:
+    sid = str(stop["bstopid"])
+    favs: list[dict[str, Any]] = st.session_state.fav_stops
+    if any(str(x["bstopid"]) == sid for x in favs):
+        st.session_state.fav_stops = [x for x in favs if str(x["bstopid"]) != sid]
+    else:
+        favs.append(stop)
+
+
+def toggle_fav_route(route: dict[str, Any]) -> None:
+    rid = str(route["lineid"])
+    favs: list[dict[str, Any]] = st.session_state.fav_routes
+    if any(str(x["lineid"]) == rid for x in favs):
+        st.session_state.fav_routes = [x for x in favs if str(x["lineid"]) != rid]
+    else:
+        favs.append(route)
+
+
+# ---------------------------------------------------------------------------
+# 3. 인증키(st.secrets["seoulkey"]) 및 Busan BIMS XML API 호출
+# ---------------------------------------------------------------------------
+def get_api_key() -> str:
+    try:
+        인증키 = str(st.secrets["busankey"]).strip()
+        return 인증키 if 인증키 and 인증키 != "YOUR_API_KEY" else ""
+    except Exception:
+        return ""
+
+
+def call_bims_xml(operation: str, params: dict[str, Any], base_url: str = DEFAULT_BASE_URL) -> list[dict[str, str]]:
+    """
+    Busan BIMS REST GET XML 호출 및 <item> 파싱.
+    st.secrets["busankey"] 값을 serviceKey 파라미터로 전달합니다.
+    """
+    인증키 = get_api_key()
+    if not 인증키:
+        raise RuntimeError('st.secrets["busankey"] 인증키가 설정되지 않았습니다.')
+
+    query_items = [f"serviceKey={인증키}"]
+    for k, v in params.items():
+        if v is not None and str(v).strip() != "":
+            query_items.append(f"{k}={quote(str(v).strip())}")
+
+    clean_base = base_url.rstrip("/")
+    url = f"{clean_base}/{operation}?{'&'.join(query_items)}"
+
+    resp = requests.get(url, timeout=8)
+    resp.raise_for_status()
+
+    root = ET.fromstring(resp.content)
+    result_code = (root.findtext(".//resultCode") or "").strip()
+    result_msg = (root.findtext(".//resultMsg") or "").strip()
+
+    if result_code and result_code != "00":
+        raise RuntimeError(f"OpenAPI 오류 [{result_code}]: {result_msg}")
+
+    rows: list[dict[str, str]] = []
+    for item in root.findall(".//item"):
+        entry = {child.tag.lower(): (child.text or "").strip() for child in item}
+        if entry:
+            rows.append(entry)
+    return rows
+
+
+def format_eta_label(min_val: str, station_val: str) -> str:
+    m = (min_val or "").strip()
+    s = (station_val or "").strip()
+    if not m and not s:
+        return "정보 없음"
+    if m.isdigit():
+        return f"{m}분 후 ({s}정류장 전)" if s else f"{m}분 후"
+    return f"{m} ({s}정류장 전)" if s else m
+
+
+def eta_sort_key(min_val: str) -> tuple[int, int]:
+    m = (min_val or "").strip()
+    if m.isdigit():
+        return (0, int(m))
+    return (1, 9999)
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_stops(query: str, live: bool, base_url: str) -> list[dict[str, Any]]:
+    """1) 정류소정보 조회 (busStopList): bstopnm, arsno, pageNo, numOfRows"""
+    q = query.strip()
+    if live and get_api_key():
+        try:
+            params: dict[str, Any] = {"pageNo": 1, "numOfRows": 20}
+            if q:
+                if q.isdigit() and len(q) <= 5:
+                    params["arsno"] = q
+                else:
+                    params["bstopnm"] = q
+            raw_rows = call_bims_xml("busStopList", params, base_url)
+            parsed = []
+            for r in raw_rows:
+                lon = pd.to_numeric(r.get("gpsx"), errors="coerce")
+                lat = pd.to_numeric(r.get("gpsy"), errors="coerce")
+                parsed.append({
+                    "bstopid": r.get("bstopid", ""),
+                    "bstopnm": r.get("bstopnm", ""),
+                    "arsno": r.get("arsno", "-"),
+                    "gpsx": float(lon) if pd.notna(lon) else 129.0756,
+                    "gpsy": float(lat) if pd.notna(lat) else 35.1796,
+                    "stoptype": r.get("stoptype", "일반"),
+                })
+            if parsed:
+                return parsed
+        except Exception as exc:
+            st.warning(f"정류소정보 조회(busStopList) 오류 — 샘플 표시: {exc}")
+
+    if not q:
+        return SAMPLE_STOPS
+    return [s for s in SAMPLE_STOPS if q.lower() in s["bstopnm"].lower() or q in str(s["arsno"])]
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_routes(query: str, live: bool, base_url: str) -> list[dict[str, Any]]:
+    """2) 노선정보 조회 (busInfo): lineno, lineid"""
+    q = query.strip()
+    if live and get_api_key():
+        try:
+            params: dict[str, Any] = {}
+            if q:
+                if q.isdigit() and len(q) >= 8:
+                    params["lineid"] = q
+                else:
+                    params["lineno"] = q
+            raw_rows = call_bims_xml("busInfo", params, base_url)
+            parsed = []
+            for r in raw_rows:
+                parsed.append({
+                    "lineid": r.get("lineid", ""),
+                    "buslinenum": r.get("buslinenum") or r.get("lineno") or q,
+                    "bustype": r.get("bustype", "일반버스"),
+                    "startpoint": r.get("startpoint", ""),
+                    "endpoint": r.get("endpoint", ""),
+                    "firsttime": r.get("firsttime", ""),
+                    "endtime": r.get("endtime", ""),
+                    "headway": r.get("headway", ""),
+                })
+            if parsed:
+                return parsed
+        except Exception as exc:
+            st.warning(f"노선정보 조회(busInfo) 오류 — 샘플 표시: {exc}")
+
+    if not q:
+        return SAMPLE_ROUTES
+    return [
+        r for r in SAMPLE_ROUTES
+        if q.lower() in str(r["buslinenum"]).lower()
+        or q.lower() in r["startpoint"].lower()
+        or q.lower() in r["endpoint"].lower()
+    ]
+
+
+@st.cache_data(ttl=20, show_spinner=False)
+def fetch_stop_arrivals(bstopid: str, arsno: str, mode: str, live: bool, base_url: str) -> list[dict[str, Any]]:
+    """4) 정류소 도착정보 조회(stopArrByBstopid) 또는 6) ARS 조회(bitArrByArsno)"""
+    if live and get_api_key():
+        try:
+            if mode == "ARS번호(bitArrByArsno)" and arsno and arsno != "-":
+                raw_rows = call_bims_xml("bitArrByArsno", {"arsno": arsno}, base_url)
+            else:
+                raw_rows = call_bims_xml("stopArrByBstopid", {"bstopid": bstopid}, base_url)
+            if raw_rows:
+                return raw_rows
+        except Exception as exc:
+            st.warning(f"정류소 도착정보 조회 오류 — 샘플 표시: {exc}")
+
+    return SAMPLE_ARRIVALS_BY_STOP.get(str(bstopid), [])
+
+
+@st.cache_data(ttl=20, show_spinner=False)
+def fetch_route_stations_and_buses(lineid: str, live: bool, base_url: str) -> list[dict[str, Any]]:
+    """3) 노선 정류소 조회 (busInfoByRouteld): 정류소 목록 + 실시간 버스 위치(lat, lin, carno)"""
+    if live and get_api_key() and lineid:
+        try:
+            raw_rows = call_bims_xml("busInfoByRouteld", {"lineid": lineid}, base_url)
+            parsed = []
+            for r in raw_rows:
+                lat = pd.to_numeric(r.get("lat"), errors="coerce")
+                lon = pd.to_numeric(r.get("lin") or r.get("lon") or r.get("gpsx"), errors="coerce")
+                seq = pd.to_numeric(r.get("bstopidx"), errors="coerce")
+                parsed.append({
+                    "bstopidx": int(seq) if pd.notna(seq) else 0,
+                    "bstopnm": r.get("bstopnm", ""),
+                    "arsno": r.get("arsno", ""),
+                    "nodeid": r.get("nodeid", ""),
+                    "nodekn": r.get("nodekn", ""),
+                    "rpoint": r.get("rpoint", "0"),
+                    "lat": float(lat) if pd.notna(lat) else None,
+                    "lon": float(lon) if pd.notna(lon) else None,
+                    "carno": r.get("carno", ""),
+                    "direction": r.get("direction", ""),
+                    "gpsym": r.get("gpsym", ""),
+                    "lowplate": r.get("lowplate", ""),
+                })
+            if parsed:
+                return parsed
+        except Exception as exc:
+            st.warning(f"노선 정류소/버스 위치 조회(busInfoByRouteld) 오류 — 샘플 표시: {exc}")
+
+    return SAMPLE_LINE_STATIONS_AND_BUSES.get(str(lineid), [])
+
+
+# ---------------------------------------------------------------------------
+# 4. 화면 렌더링: 홈 / 정류장 / 노선
+# ---------------------------------------------------------------------------
+def render_home(live: bool, base_url: str) -> None:
+    st.title("부산 버스정보시스템 (Busan BIMS)")
+    st.caption("공공데이터 오픈API 활용가이드 v2.0 기준 — 검색·즐겨찾기 홈 화면")
+
+    st.subheader("즐겨찾기")
+    c1, c2 = st.columns(2)
+    with c1:
+        st.markdown("**즐겨찾기 정류장**")
+        if st.session_state.fav_stops:
+            for s in st.session_state.fav_stops:
+                if st.button(f"{s['bstopnm']} ({s['arsno']})", key=f"fav_s_{s['bstopid']}", use_container_width=True):
+                    go_stop(s)
+        else:
+            st.caption("등록된 즐겨찾기 정류장이 없습니다.")
+
+    with c2:
+        st.markdown("**즐겨찾기 노선**")
+        if st.session_state.fav_routes:
+            for r in st.session_state.fav_routes:
+                label = f"{r['buslinenum']}번"
+                if r.get("startpoint") or r.get("endpoint"):
+                    label += f" ({r.get('startpoint', '')} ↔ {r.get('endpoint', '')})"
+                if st.button(label, key=f"fav_r_{r['lineid']}", use_container_width=True):
+                    go_route(r)
+        else:
+            st.caption("등록된 즐겨찾기 노선이 없습니다.")
+
+    st.divider()
+    query = st.text_input("정류장명, ARS 번호, 또는 버스번호 검색", placeholder="예: 부산시청, 13708, 179, 1010")
+
+    stops = fetch_stops(query, live, base_url)
+    routes = fetch_routes(query, live, base_url)
+
+    col_s, col_r = st.columns(2)
+    with col_s:
+        st.subheader("정류장 검색 (busStopList)")
+        for s in stops:
+            b_open, b_star = st.columns([5, 1])
+            with b_open:
+                if st.button(f"{s['bstopnm']} [ARS {s['arsno']}]", key=f"open_s_{s['bstopid']}", use_container_width=True):
+                    go_stop(s)
+            with b_star:
+                starred = any(str(x["bstopid"]) == str(s["bstopid"]) for x in st.session_state.fav_stops)
+                if st.button("★" if starred else "☆", key=f"star_s_{s['bstopid']}"):
+                    toggle_fav_stop(s)
+                    st.rerun()
+
+    with col_r:
+        st.subheader("노선 검색 (busInfo)")
+        for r in routes:
+            b_open, b_star = st.columns([5, 1])
+            with b_open:
+                info_txt = f"{r['buslinenum']}번 ({r.get('bustype', '')})"
+                if r.get("startpoint") or r.get("endpoint"):
+                    info_txt += f" — {r.get('startpoint', '')} → {r.get('endpoint', '')}"
+                if st.button(info_txt, key=f"open_r_{r['lineid']}", use_container_width=True):
+                    go_route(r)
+            with b_star:
+                starred = any(str(x["lineid"]) == str(r["lineid"]) for x in st.session_state.fav_routes)
+                if st.button("★" if starred else "☆", key=f"star_r_{r['lineid']}"):
+                    toggle_fav_route(r)
+                    st.rerun()
+
+
+def render_stop(live: bool, base_url: str) -> None:
+    stop = st.session_state.selected_stop
+    h_title, h_fav = st.columns([5, 1])
+    with h_title:
+        st.title(f"정류장: {stop['bstopnm']}")
+        st.caption(f"정류소ID: {stop['bstopid']} | ARS 번호: {stop['arsno']} | 구분: {stop.get('stoptype', '일반')}")
+    with h_fav:
+        starred = any(str(x["bstopid"]) == str(stop["bstopid"]) for x in st.session_state.fav_stops)
+        if st.button("★ 해제" if starred else "☆ 추가", key="cur_s_star", use_container_width=True):
+            toggle_fav_stop(stop)
+            st.rerun()
+
+    c_mode, c_ref = st.columns([3, 1])
+    with c_mode:
+        arr_mode = st.selectbox(
+            "도착정보 조회 오퍼레이션 선택",
+            ["정류장ID(stopArrByBstopid)", "ARS번호(bitArrByArsno)"],
+        )
+    with c_ref:
+        st.write("")
+        if st.button("실시간 도착 새로고침", use_container_width=True):
+            fetch_stop_arrivals.clear()
+
+    arrivals = fetch_stop_arrivals(str(stop["bstopid"]), str(stop["arsno"]), arr_mode, live, base_url)
+    if not arrivals:
+        st.info("현재 도착 예정 버스 정보가 없습니다.")
+        return
+
+    sorted_arrivals = sorted(arrivals, key=lambda x: eta_sort_key(str(x.get("min1", ""))))
+    st.subheader(f"경유 노선 실시간 도착 정보 ({len(sorted_arrivals)}개 노선)")
+
+    for idx, item in enumerate(sorted_arrivals):
+        with st.container(border=True):
+            c1, c2, c3, c4 = st.columns([2, 2.5, 2.5, 2])
+            c1.markdown(f"### {item.get('lineno', '-')}번")
+            c1.caption(f"{item.get('bustype', '')} · 순번 {item.get('bstopidx', '-')}")
+
+            bus1_type = "저상" if str(item.get("lowplate1", "")) == "1" else "일반"
+            c2.markdown("**앞차 도착정보**")
+            c2.write(format_eta_label(str(item.get("min1", "")), str(item.get("station1", ""))))
+            c2.caption(f"차량번호: {item.get('carno1') or '-'} ({bus1_type})")
+
+            c3.markdown("**뒷차 도착정보**")
+            if item.get("min2") or item.get("station2") or item.get("carno2"):
+                bus2_type = "저상" if str(item.get("lowplate2", "")) == "1" else "일반"
+                c3.write(format_eta_label(str(item.get("min2", "")), str(item.get("station2", ""))))
+                c3.caption(f"차량번호: {item.get('carno2') or '-'} ({bus2_type})")
+            else:
+                c3.caption("뒷차 정보 없음")
+
+            with c4:
+                st.write("")
+                if st.button("노선 버스 위치 지도", key=f"map_btn_{item.get('lineid', idx)}_{idx}", use_container_width=True):
+                    go_route({
+                        "lineid": item.get("lineid", ""),
+                        "buslinenum": item.get("lineno", ""),
+                        "bustype": item.get("bustype", ""),
+                        "startpoint": "",
+                        "endpoint": item.get("nodenm", stop["bstopnm"]),
+                    })
+
+
+def render_route(live: bool, base_url: str) -> None:
+    route = st.session_state.selected_route
+    h_title, h_fav = st.columns([5, 1])
+    with h_title:
+        st.title(f"노선: {route.get('buslinenum', '')}번")
+        meta_parts = [f"노선ID: {route.get('lineid', '')}"]
+        if route.get("bustype"):
+            meta_parts.append(f"종류: {route['bustype']}")
+        if route.get("startpoint") or route.get("endpoint"):
+            meta_parts.append(f"기점→종점: {route.get('startpoint', '')} → {route.get('endpoint', '')}")
+        if route.get("headway"):
+            meta_parts.append(f"배차간격: {route['headway']}분")
+        st.caption(" | ".join(meta_parts))
+    with h_fav:
+        starred = any(str(x["lineid"]) == str(route["lineid"]) for x in st.session_state.fav_routes)
+        if st.button("★ 해제" if starred else "☆ 추가", key="cur_r_star", use_container_width=True):
+            toggle_fav_route(route)
+            st.rerun()
+
+    if st.button("실시간 버스 위치 새로고침"):
+        fetch_route_stations_and_buses.clear()
+
+    records = fetch_route_stations_and_buses(str(route["lineid"]), live, base_url)
+    if not records:
+        st.info("조회된 노선 정류소 및 버스 위치 데이터가 없습니다.")
+        return
+
+    df_all = pd.DataFrame(records)
+    df_coords = df_all.dropna(subset=["lat", "lon"]).copy()
+    df_buses = df_coords[df_coords["carno"].fillna("").astype(str).str.strip() != ""].copy()
+
+    st.subheader("실시간 운행 버스 위치 지도 (busInfoByRouteld)")
+    layers = []
+
+    if not df_coords.empty:
+        layers.append(
+            pdk.Layer(
+                "ScatterplotLayer",
+                data=df_coords,
+                get_position=["lon", "lat"],
+                get_radius=75,
+                get_fill_color=[100, 116, 139, 140],
+                pickable=True,
+            )
+        )
+
+    if not df_buses.empty:
+        df_buses["bus_label"] = df_buses.apply(
+            lambda r: f"{r['carno']} ({'저상' if str(r.get('lowplate', '')) == '1' else '일반'})",
+            axis=1,
+        )
+        layers.append(
+            pdk.Layer(
+                "ScatterplotLayer",
+                data=df_buses,
+                get_position=["lon", "lat"],
+                get_radius=210,
+                get_fill_color=[220, 38, 38, 230],
+                pickable=True,
+            )
+        )
+
+    center_df = df_buses if not df_buses.empty else df_coords
+    if not center_df.empty:
+        view = pdk.ViewState(
+            latitude=float(center_df["lat"].mean()),
+            longitude=float(center_df["lon"].mean()),
+            zoom=12,
+        )
+        st.pydeck_chart(
+            pdk.Deck(
+                layers=layers,
+                initial_view_state=view,
+                tooltip={"text": "{bstopnm} (순번 {bstopidx})\n차량: {carno}\nGPS시간: {gpsym}"},
+            ),
+            use_container_width=True,
+        )
+    else:
+        st.info("지도에 표시할 좌표 데이터가 없습니다.")
+
+    c_bus_tbl, c_st_tbl = st.columns(2)
+    with c_bus_tbl:
+        st.subheader(f"현재 운행 중 버스 ({len(df_buses)}대)")
+        if not df_buses.empty:
+            st.dataframe(
+                df_buses[["carno", "bstopnm", "bstopidx", "gpsym", "lowplate"]].rename(
+                    columns={
+                        "carno": "차량번호",
+                        "bstopnm": "위치 정류장",
+                        "bstopidx": "순번",
+                        "gpsym": "GPS시간",
+                        "lowplate": "저상(1)",
+                    }
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )
+        else:
+            st.caption("현재 좌표가 잡힌 운행 차량이 없습니다.")
+
+    with c_st_tbl:
+        st.subheader(f"노선 정류소 목록 ({len(df_all)}개)")
+        st.dataframe(
+            df_all[["bstopidx", "bstopnm", "arsno", "nodekn", "rpoint"]].rename(
+                columns={
+                    "bstopidx": "순번",
+                    "bstopnm": "정류소명",
+                    "arsno": "ARS",
+                    "nodekn": "노드구분",
+                    "rpoint": "회차점",
+                }
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+
+def main() -> None:
+    init_state()
+
+    with st.sidebar:
+        st.header("화면 이동")
+        pages = ["홈", "정류장", "노선"]
+        choice = st.radio("메뉴", pages, index=pages.index(st.session_state.page))
+        if choice != st.session_state.page:
+            st.session_state.page = choice
+            st.rerun()
+
+        st.divider()
+        live = st.checkbox("실제 Busan BIMS API 호출", value=bool(get_api_key()))
+        base_url = st.text_input("서비스 Base URL", value=DEFAULT_BASE_URL)
+        if not get_api_key():
+            st.caption('`.streamlit/secrets.toml` 또는 Streamlit Secrets에 `busankey`를 설정하면 실데이터를 호출합니다.')
+
+    if st.session_state.page == "홈":
+        render_home(live, base_url)
+    elif st.session_state.page == "정류장":
+        render_stop(live, base_url)
+    else:
+        render_route(live, base_url)
+
+
+if __name__ == "__main__":
+    main()
