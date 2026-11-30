@@ -662,7 +662,7 @@ def render_route(live: bool, base_url: str) -> None:
             )
         )
 
-        if not df_buses.empty:
+            if not df_buses.empty:
         layers.append(
             pdk.Layer(
                 "IconLayer",
@@ -670,11 +670,9 @@ def render_route(live: bool, base_url: str) -> None:
                 get_icon="icon_data",
                 get_position=["lon", "lat"],
                 get_angle="angle",
-                # 지도상의 실제 크기(미터) 기준 → 확대/축소에 따라 아이콘도 함께 커지고 작아짐
                 size_units="meters",
                 get_size=200,
                 size_scale=1,
-                # 너무 작아지거나 커지지 않도록 화면상 픽셀 한계를 둠
                 size_min_pixels=14,
                 size_max_pixels=40,
                 pickable=True,
