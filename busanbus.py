@@ -3,6 +3,7 @@ from urllib.parse import quote
 import xml.etree.ElementTree as ET
 import base64
 import io
+import json
 import math
 from PIL import Image, ImageDraw
 import pandas as pd
@@ -14,6 +15,10 @@ from streamlit_geolocation import streamlit_geolocation
 st.set_page_config(page_title="부산 버스정보시스템 (Busan BIMS v2.0)", layout="wide")
 
 DEFAULT_BASE_URL = "https://apis.data.go.kr/6260000/BusanBIMS"
+
+# 버스 아이콘 색상 (일반: 빨강 / 저상: 초록)
+RED_RGBA = (239, 68, 68, 245)
+GREEN_RGBA = (34, 197, 94, 245)
 
 # ---------------------------------------------------------------------------
 # 1. 폴백/테스트용 샘플 데이터 (활용가이드 v2.0 필드 구조 기준)
@@ -128,7 +133,7 @@ SAMPLE_LINE_STATIONS_AND_BUSES: dict[str, list[dict[str, Any]]] = {
     "5200179000": [
         {"bstopidx": 14, "bstopnm": "부곡4동주민센터(온천장역)", "arsno": "11106", "nodeid": "175090301", "nodekn": "3", "rpoint": "0", "lat": 35.2207808, "lon": 129.0886784, "carno": "70자2758", "direction": "1", "gpsym": "174503", "lowplate": "1"},
         {"bstopidx": 28, "bstopnm": "부산시청", "arsno": "13708", "nodeid": "505780000", "nodekn": "3", "rpoint": "0", "lat": 35.179937855685, "lon": 129.07691415917, "carno": "", "direction": "", "gpsym": "", "lowplate": ""},
-        {"bstopidx": 35, "bstopnm": "서면역", "arsno": "05501", "nodeid": "192120101", "nodekn": "3", "rpoint": "0", "lat": 35.1578, "lon": 129.0591, "carno": "70자2938", "direction": "1", "gpsym": "174510", "lowplate": "1"},
+        {"bstopidx": 35, "bstopnm": "서면역", "arsno": "05501", "nodeid": "192120101", "nodekn": "3", "rpoint": "0", "lat": 35.1578, "lon": 129.0591, "carno": "70자2938", "direction": "1", "gpsym": "174510", "lowplate": "0"},
     ],
     "5201010000": [
         {"bstopidx": 31, "bstopnm": "서면역", "arsno": "05501", "nodeid": "192120101", "nodekn": "3", "rpoint": "0", "lat": 35.1578, "lon": 129.0591, "carno": "", "direction": "", "gpsym": "", "lowplate": ""},
@@ -138,15 +143,19 @@ SAMPLE_LINE_STATIONS_AND_BUSES: dict[str, list[dict[str, Any]]] = {
 
 
 # ---------------------------------------------------------------------------
-# 2. 세션 상태 및 이동 헬퍼
+# 2. 세션 상태 및 이동/즐겨찾기/지도 포커스 헬퍼 (버튼의 on_click 콜백으로 사용)
 # ---------------------------------------------------------------------------
 def init_state() -> None:
     defaults: dict[str, Any] = {
         "page": "홈",
         "selected_stop": SAMPLE_STOPS[0],
         "selected_route": SAMPLE_ROUTES[0],
+        # 처음부터 비어 있게 하려면 아래 두 줄을 [] 로 바꾸세요.
         "fav_stops": [SAMPLE_STOPS[0]],
         "fav_routes": [SAMPLE_ROUTES[0]],
+        "my_loc": None,
+        "focus_me": False,
+        "map_nonce": 0,
     }
     for key, val in defaults.items():
         if key not in st.session_state:
@@ -161,6 +170,7 @@ def go_stop(stop: dict[str, Any]) -> None:
 def go_route(route: dict[str, Any]) -> None:
     st.session_state.selected_route = route
     st.session_state.page = "노선"
+    st.session_state.focus_me = False
 
 
 def toggle_fav_stop(stop: dict[str, Any]) -> None:
@@ -179,6 +189,18 @@ def toggle_fav_route(route: dict[str, Any]) -> None:
         st.session_state.fav_routes = [x for x in favs if str(x["lineid"]) != rid]
     else:
         favs.append(route)
+
+
+def request_focus_me() -> None:
+    """'내 위치 중심' 버튼: 누를 때마다 지도를 새로 만들어 내 위치로 이동"""
+    st.session_state.focus_me = True
+    st.session_state.map_nonce += 1
+
+
+def clear_focus_me() -> None:
+    """'노선 중심으로 되돌리기' 버튼"""
+    st.session_state.focus_me = False
+    st.session_state.map_nonce += 1
 
 
 # ---------------------------------------------------------------------------
@@ -379,8 +401,160 @@ def fetch_route_stations_and_buses(lineid: str, live: bool, base_url: str) -> li
 
     return SAMPLE_LINE_STATIONS_AND_BUSES.get(str(lineid), [])
 
+
 # ---------------------------------------------------------------------------
-# 4. 화면 렌더링: 홈 / 정류장 / 노선
+# 4. 공통 UI 헬퍼 (CSS, 즐겨찾기 빈 화면, URL 복사 버튼, 지도 아이콘, 범례)
+# ---------------------------------------------------------------------------
+def inject_css() -> None:
+    """즐겨찾기 삭제(휴지통) 버튼을 빨간 테두리로 표시"""
+    st.markdown(
+        """
+        <style>
+        [class*="st-key-del_"] button {
+            border: 1.5px solid #ef4444 !important;
+            color: #ef4444 !important;
+        }
+        [class*="st-key-del_"] button:hover {
+            background: rgba(239, 68, 68, 0.12) !important;
+            border-color: #ef4444 !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def render_empty_favorite(title: str) -> None:
+    st.markdown(
+        f"""
+        <div style="padding:18px 0; text-align:center;">
+            <div style="color:#9ca3af; font-size:1rem;">{title}</div>
+            <div style="color:#9ca3af; font-size:0.8rem; margin-top:4px;">
+                즐겨찾기를 추가하여 더 편리하게 이용해보세요!
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def render_copy_button(text: str) -> None:
+    """브라우저에서 직접 클립보드에 복사하는 버튼 (서버 쪽 코드로는 클립보드 접근 불가)"""
+    html = """
+    <style>
+      body { margin: 0; font-family: "Source Sans", "Source Sans Pro", sans-serif; }
+      button {
+        width: 100%; height: 38px; border-radius: 8px; cursor: pointer;
+        border: 1px solid rgba(128,128,128,0.5); background: #31333F; color: #fff; font-size: 14px;
+      }
+      button:hover { border-color: #ff4b4b; color: #ff4b4b; }
+      #msg { margin-top: 6px; font-size: 12px; min-height: 16px; }
+    </style>
+    <button id="copy-btn">URL 복사하기</button>
+    <div id="msg"></div>
+    <script>
+      const url = __URL__;
+      const msg = document.getElementById("msg");
+      function done() {
+        msg.style.color = "#21c354";
+        msg.textContent = "URL이 클립보드에 복사되었습니다.";
+      }
+      function fallbackCopy() {
+        const ta = document.createElement("textarea");
+        ta.value = url;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        try {
+          document.execCommand("copy");
+          done();
+        } catch (err) {
+          msg.style.color = "#ef4444";
+          msg.textContent = "복사에 실패했습니다. 주소를 직접 선택해 복사해 주세요.";
+        }
+        document.body.removeChild(ta);
+      }
+      document.getElementById("copy-btn").addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(url);
+          done();
+        } catch (e) {
+          fallbackCopy();
+        }
+      });
+    </script>
+    """.replace("__URL__", json.dumps(text))
+    try:
+        import streamlit.components.v1 as components
+
+        components.html(html, height=80)
+    except Exception:
+        # 컴포넌트를 쓸 수 없으면 코드 블록(우측 상단 복사 아이콘)으로 대체
+        st.code(text, language=None)
+
+
+def _compute_bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """두 좌표 (lat1, lon1) -> (lat2, lon2)의 진행 방위각(북=0, 시계방향=0~360) 계산"""
+    if abs(lat2 - lat1) < 1e-7 and abs(lon2 - lon1) < 1e-7:
+        return 0.0
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    dlon = math.radians(lon2 - lon1)
+    x = math.sin(dlon) * math.cos(phi2)
+    y = math.cos(phi1) * math.sin(phi2) - math.sin(phi1) * math.cos(phi2) * math.cos(dlon)
+    bearing = math.degrees(math.atan2(x, y))
+    return (bearing + 360.0) % 360.0
+
+
+@st.cache_data(show_spinner=False)
+def _arrow_png_bytes(fill_rgba: tuple[int, int, int, int]) -> bytes:
+    """위쪽(북=0도)을 가리키는 128x128 투명 배경 화살표 PNG 바이트 생성"""
+    outline_rgba = (255, 255, 255, 255)
+    size = 128
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    arrow_points = [(64, 10), (110, 110), (64, 84), (18, 110)]
+    draw.polygon(arrow_points, fill=fill_rgba, outline=outline_rgba)
+    draw.line(arrow_points + [arrow_points[0]], fill=outline_rgba, width=6, joint="curve")
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _icon_spec(fill_rgba: tuple[int, int, int, int]) -> dict[str, Any]:
+    encoded = base64.b64encode(_arrow_png_bytes(fill_rgba)).decode("ascii")
+    return {
+        "url": f"data:image/png;base64,{encoded}",
+        "width": 128,
+        "height": 128,
+        "anchorX": 64,
+        "anchorY": 64,
+        "mask": False,
+    }
+
+
+def _lowplate_mark(value: Any) -> str:
+    s = str(value).strip()
+    if s == "1":
+        return "O"
+    if s == "0":
+        return "X"
+    return "-"
+
+
+def render_map_legend() -> None:
+    """지도 바깥 범례: 일반(빨강) / 저상(초록)"""
+    for rgba, label in ((RED_RGBA, "일반"), (GREEN_RGBA, "저상")):
+        c_icon, c_text = st.columns([0.4, 12], vertical_alignment="center")
+        c_icon.image(_arrow_png_bytes(rgba), width=24)
+        c_text.markdown(f"\\- {label}")
+
+
+# ---------------------------------------------------------------------------
+# 5. 화면 렌더링: 홈 / 정류장 / 노선
 # ---------------------------------------------------------------------------
 def render_home(live: bool, base_url: str) -> None:
     st.title("부산 버스정보시스템 (Busan BIMS)")
@@ -391,23 +565,53 @@ def render_home(live: bool, base_url: str) -> None:
     with c1:
         st.markdown("**즐겨찾기 정류장**")
         if st.session_state.fav_stops:
-            for s in st.session_state.fav_stops:
-                if st.button(f"{s['bstopnm']} ({s['arsno']})", key=f"fav_s_{s['bstopid']}", use_container_width=True):
-                    go_stop(s)
+            for s in list(st.session_state.fav_stops):
+                b_open, b_del = st.columns([5, 1])
+                with b_open:
+                    st.button(
+                        f"{s['bstopnm']} ({s['arsno']})",
+                        key=f"fav_s_{s['bstopid']}",
+                        width="stretch",
+                        on_click=go_stop,
+                        args=(s,),
+                    )
+                with b_del:
+                    st.button(
+                        "🗑️",
+                        key=f"del_s_{s['bstopid']}",
+                        help="즐겨찾기 해제",
+                        on_click=toggle_fav_stop,
+                        args=(s,),
+                    )
         else:
-            st.caption("등록된 즐겨찾기 정류장이 없습니다.")
+            render_empty_favorite("즐겨찾기한 정류장이 없습니다.")
 
     with c2:
         st.markdown("**즐겨찾기 노선**")
         if st.session_state.fav_routes:
-            for r in st.session_state.fav_routes:
+            for r in list(st.session_state.fav_routes):
                 label = f"{r['buslinenum']}번"
                 if r.get("startpoint") or r.get("endpoint"):
                     label += f" ({r.get('startpoint', '')} ↔ {r.get('endpoint', '')})"
-                if st.button(label, key=f"fav_r_{r['lineid']}", use_container_width=True):
-                    go_route(r)
+                b_open, b_del = st.columns([5, 1])
+                with b_open:
+                    st.button(
+                        label,
+                        key=f"fav_r_{r['lineid']}",
+                        width="stretch",
+                        on_click=go_route,
+                        args=(r,),
+                    )
+                with b_del:
+                    st.button(
+                        "🗑️",
+                        key=f"del_r_{r['lineid']}",
+                        help="즐겨찾기 해제",
+                        on_click=toggle_fav_route,
+                        args=(r,),
+                    )
         else:
-            st.caption("등록된 즐겨찾기 노선이 없습니다.")
+            render_empty_favorite("즐겨찾기한 노선이 없습니다.")
 
     st.divider()
     query = st.text_input("정류장명, ARS 번호, 또는 버스번호 검색", placeholder="예: 부산시청, 13708, 179, 1010")
@@ -421,13 +625,21 @@ def render_home(live: bool, base_url: str) -> None:
         for s in stops:
             b_open, b_star = st.columns([5, 1])
             with b_open:
-                if st.button(f"{s['bstopnm']} [ARS {s['arsno']}]", key=f"open_s_{s['bstopid']}", use_container_width=True):
-                    go_stop(s)
+                st.button(
+                    f"{s['bstopnm']} [ARS {s['arsno']}]",
+                    key=f"open_s_{s['bstopid']}",
+                    width="stretch",
+                    on_click=go_stop,
+                    args=(s,),
+                )
             with b_star:
                 starred = any(str(x["bstopid"]) == str(s["bstopid"]) for x in st.session_state.fav_stops)
-                if st.button("★" if starred else "☆", key=f"star_s_{s['bstopid']}"):
-                    toggle_fav_stop(s)
-                    st.rerun()
+                st.button(
+                    "★" if starred else "☆",
+                    key=f"star_s_{s['bstopid']}",
+                    on_click=toggle_fav_stop,
+                    args=(s,),
+                )
 
     with col_r:
         st.subheader("노선 검색 (busInfo)")
@@ -437,13 +649,21 @@ def render_home(live: bool, base_url: str) -> None:
                 info_txt = f"{r['buslinenum']}번 ({r.get('bustype', '')})"
                 if r.get("startpoint") or r.get("endpoint"):
                     info_txt += f" — {r.get('startpoint', '')} → {r.get('endpoint', '')}"
-                if st.button(info_txt, key=f"open_r_{r['lineid']}", use_container_width=True):
-                    go_route(r)
+                st.button(
+                    info_txt,
+                    key=f"open_r_{r['lineid']}",
+                    width="stretch",
+                    on_click=go_route,
+                    args=(r,),
+                )
             with b_star:
                 starred = any(str(x["lineid"]) == str(r["lineid"]) for x in st.session_state.fav_routes)
-                if st.button("★" if starred else "☆", key=f"star_r_{r['lineid']}"):
-                    toggle_fav_route(r)
-                    st.rerun()
+                st.button(
+                    "★" if starred else "☆",
+                    key=f"star_r_{r['lineid']}",
+                    on_click=toggle_fav_route,
+                    args=(r,),
+                )
 
 
 def render_stop(live: bool, base_url: str) -> None:
@@ -454,9 +674,13 @@ def render_stop(live: bool, base_url: str) -> None:
         st.caption(f"정류소ID: {stop['bstopid']} | ARS 번호: {stop['arsno']} | 구분: {stop.get('stoptype', '일반')}")
     with h_fav:
         starred = any(str(x["bstopid"]) == str(stop["bstopid"]) for x in st.session_state.fav_stops)
-        if st.button("★ 해제" if starred else "☆ 추가", key="cur_s_star", use_container_width=True):
-            toggle_fav_stop(stop)
-            st.rerun()
+        st.button(
+            "★ 해제" if starred else "☆ 추가",
+            key="cur_s_star",
+            width="stretch",
+            on_click=toggle_fav_stop,
+            args=(stop,),
+        )
 
     c_mode, c_ref = st.columns([3, 1])
     with c_mode:
@@ -466,7 +690,7 @@ def render_stop(live: bool, base_url: str) -> None:
         )
     with c_ref:
         st.write("")
-        if st.button("실시간 도착 새로고침", use_container_width=True):
+        if st.button("실시간 도착 새로고침", width="stretch"):
             fetch_stop_arrivals.clear()
 
     arrivals = fetch_stop_arrivals(str(stop["bstopid"]), str(stop["arsno"]), arr_mode, live, base_url)
@@ -498,47 +722,20 @@ def render_stop(live: bool, base_url: str) -> None:
 
             with c4:
                 st.write("")
-                if st.button("노선 버스 위치 지도", key=f"map_btn_{item.get('lineid', idx)}_{idx}", use_container_width=True):
-                    go_route({
-                        "lineid": item.get("lineid", ""),
-                        "buslinenum": item.get("lineno", ""),
-                        "bustype": item.get("bustype", ""),
-                        "startpoint": "",
-                        "endpoint": item.get("nodenm", stop["bstopnm"]),
-                    })
-
-
-def _compute_bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    """두 좌표 (lat1, lon1) -> (lat2, lon2)의 진행 방위각(북=0, 시계방향=0~360) 계산"""
-    if abs(lat2 - lat1) < 1e-7 and abs(lon2 - lon1) < 1e-7:
-        return 0.0
-    phi1 = math.radians(lat1)
-    phi2 = math.radians(lat2)
-    dlon = math.radians(lon2 - lon1)
-    x = math.sin(dlon) * math.cos(phi2)
-    y = math.cos(phi1) * math.sin(phi2) - math.sin(phi1) * math.cos(phi2) * math.cos(dlon)
-    bearing = math.degrees(math.atan2(x, y))
-    return (bearing + 360.0) % 360.0
-
-
-@st.cache_data(show_spinner=False)
-def _build_arrow_png_data_url(
-    fill_rgba: tuple[int, int, int, int] = (239, 68, 68, 245),
-    outline_rgba: tuple[int, int, int, int] = (255, 255, 255, 255),
-) -> str:
-    """위쪽(북=0도)을 가리키는 128x128 투명 배경 화살표 PNG를 data URL로 생성"""
-    size = 128
-    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-
-    arrow_points = [(64, 10), (110, 110), (64, 84), (18, 110)]
-    draw.polygon(arrow_points, fill=fill_rgba, outline=outline_rgba)
-    draw.line(arrow_points + [arrow_points[0]], fill=outline_rgba, width=6, joint="curve")
-
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    encoded = base64.b64encode(buf.getvalue()).decode("ascii")
-    return f"data:image/png;base64,{encoded}"
+                route_info = {
+                    "lineid": item.get("lineid", ""),
+                    "buslinenum": item.get("lineno", ""),
+                    "bustype": item.get("bustype", ""),
+                    "startpoint": "",
+                    "endpoint": item.get("nodenm", stop["bstopnm"]),
+                }
+                st.button(
+                    "노선 버스 위치 지도",
+                    key=f"map_btn_{item.get('lineid', idx)}_{idx}",
+                    width="stretch",
+                    on_click=go_route,
+                    args=(route_info,),
+                )
 
 
 def render_route(live: bool, base_url: str) -> None:
@@ -556,9 +753,13 @@ def render_route(live: bool, base_url: str) -> None:
         st.caption(" | ".join(meta_parts))
     with h_fav:
         starred = any(str(x["lineid"]) == str(route["lineid"]) for x in st.session_state.fav_routes)
-        if st.button("★ 해제" if starred else "☆ 추가", key="cur_r_star", use_container_width=True):
-            toggle_fav_route(route)
-            st.rerun()
+        st.button(
+            "★ 해제" if starred else "☆ 추가",
+            key="cur_r_star",
+            width="stretch",
+            on_click=toggle_fav_route,
+            args=(route,),
+        )
 
     if st.button("실시간 버스 위치 새로고침"):
         fetch_route_stations_and_buses.clear()
@@ -570,6 +771,10 @@ def render_route(live: bool, base_url: str) -> None:
 
     df_all = pd.DataFrame(records).sort_values("bstopidx").reset_index(drop=True)
     df_coords = df_all.dropna(subset=["lat", "lon"]).copy()
+    # 정류장 점에 마우스를 올렸을 때 표시할 문구
+    df_coords["tip"] = [
+        f"정류장: {nm} (순번 {idx})" for nm, idx in zip(df_coords["bstopnm"], df_coords["bstopidx"])
+    ]
 
     next_lat_map: dict[int, float] = {}
     next_lon_map: dict[int, float] = {}
@@ -598,20 +803,29 @@ def render_route(live: bool, base_url: str) -> None:
             angles.append(pydeck_angle)
             dir_labels.append(f"{bearing:.0f}°")
 
+        low_flags = [str(v).strip() == "1" for v in df_buses["lowplate"]]
         df_buses["angle"] = angles
         df_buses["heading_deg"] = dir_labels
-        arrow_url = _build_arrow_png_data_url()
-        df_buses["icon_data"] = [
-            {
-                "url": arrow_url,
-                "width": 128,
-                "height": 128,
-                "anchorX": 64,
-                "anchorY": 64,
-                "mask": False,
-            }
-            for _ in range(len(df_buses))
+        df_buses["lowplate_ox"] = [_lowplate_mark(v) for v in df_buses["lowplate"]]
+        # 저상버스는 차량번호 뒤에 (저상) 표시
+        df_buses["carno_label"] = [
+            f"{str(c).strip()}(저상)" if low else str(c).strip()
+            for c, low in zip(df_buses["carno"], low_flags)
         ]
+        df_buses["tip"] = [
+            f"차량: {cl}\n정류장: {nm} (순번 {idx})\n진행방위: {hd}\nGPS시간: {gp}"
+            for cl, nm, idx, hd, gp in zip(
+                df_buses["carno_label"],
+                df_buses["bstopnm"],
+                df_buses["bstopidx"],
+                df_buses["heading_deg"],
+                df_buses["gpsym"],
+            )
+        ]
+        # 저상: 초록 / 일반: 빨강
+        icon_red = _icon_spec(RED_RGBA)
+        icon_green = _icon_spec(GREEN_RGBA)
+        df_buses["icon_data"] = [icon_green if low else icon_red for low in low_flags]
 
     st.subheader("실시간 운행 버스 위치 지도 (busInfoByRouteld)")
     layers = []
@@ -646,9 +860,9 @@ def render_route(live: bool, base_url: str) -> None:
                 pickable=True,
             )
         )
-        
+
     my_loc = st.session_state.get("my_loc")
-    use_my_loc = bool(my_loc) and st.session_state.get("center_on_me", True)
+    use_my_loc = bool(my_loc) and st.session_state.get("focus_me", False)
 
     # 내 위치 파란 점 표시
     if my_loc:
@@ -689,33 +903,36 @@ def render_route(live: bool, base_url: str) -> None:
                 zoom=12,
                 pitch=0,
             )
+        # key가 바뀌면 지도가 새로 만들어져 시작 위치로 다시 이동합니다 (내 위치 버튼용).
         st.pydeck_chart(
             pdk.Deck(
                 layers=layers,
                 initial_view_state=view,
-                tooltip={"text": "차량: {carno}\n정류장: {bstopnm} (순번 {bstopidx})\n진행방위: {heading_deg}\nGPS시간: {gpsym}"},
+                tooltip={"text": "{tip}"},
             ),
-            use_container_width=True,
+            width="stretch",
+            key=f"route_map_{route.get('lineid', '')}_{st.session_state.get('map_nonce', 0)}",
         )
+        render_map_legend()
     else:
         st.info("지도에 표시할 좌표 데이터가 없습니다.")
-        
+
     c_bus_tbl, c_st_tbl = st.columns(2)
     with c_bus_tbl:
         st.subheader(f"현재 운행 중 버스 ({len(df_buses)}대)")
         if not df_buses.empty:
             st.dataframe(
-                df_buses[["carno", "bstopnm", "bstopidx", "heading_deg", "gpsym", "lowplate"]].rename(
+                df_buses[["carno", "bstopnm", "bstopidx", "heading_deg", "gpsym", "lowplate_ox"]].rename(
                     columns={
                         "carno": "차량번호",
                         "bstopnm": "위치 정류장",
                         "bstopidx": "순번",
                         "heading_deg": "진행방위",
                         "gpsym": "GPS시간",
-                        "lowplate": "저상(1)",
+                        "lowplate_ox": "저상",
                     }
                 ),
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
         else:
@@ -733,13 +950,20 @@ def render_route(live: bool, base_url: str) -> None:
                     "rpoint": "회차점",
                 }
             ),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
 
 
+# ---------------------------------------------------------------------------
+# 6. 메인
+# ---------------------------------------------------------------------------
 def main() -> None:
     init_state()
+    inject_css()
+
+    live = bool(get_api_key())
+    base_url = DEFAULT_BASE_URL
 
     with st.sidebar:
         st.header("화면 이동")
@@ -750,8 +974,11 @@ def main() -> None:
             st.rerun()
 
         st.divider()
-        live = st.checkbox("실제 Busan BIMS API 호출", value=bool(get_api_key()))
-        base_url = st.text_input("서비스 Base URL", value=DEFAULT_BASE_URL)
+        st.markdown("Busan BIMS API를 사용합니다.")
+        st.caption(DEFAULT_BASE_URL)
+        render_copy_button(DEFAULT_BASE_URL)
+        if not live:
+            st.caption('`.streamlit/secrets.toml` 또는 Streamlit Secrets에 `busankey`를 설정하면 실데이터를 호출합니다.')
 
         st.divider()
         st.markdown("**내 위치**")
@@ -762,12 +989,21 @@ def main() -> None:
                 "lon": float(loc["longitude"]),
             }
         if st.session_state.get("my_loc"):
-            st.checkbox("지도를 내 위치 중심으로", key="center_on_me", value=True)
+            st.button(
+                "지도를 내 위치 중심으로",
+                key="btn_focus_me",
+                width="stretch",
+                on_click=request_focus_me,
+            )
+            if st.session_state.get("focus_me"):
+                st.button(
+                    "노선 중심으로 되돌리기",
+                    key="btn_focus_route",
+                    width="stretch",
+                    on_click=clear_focus_me,
+                )
         else:
             st.caption("위 버튼을 누르고 브라우저의 위치 권한을 허용하세요.")
-            
-        if not get_api_key():
-            st.caption('`.streamlit/secrets.toml` 또는 Streamlit Secrets에 `busankey`를 설정하면 실데이터를 호출합니다.')
 
     if st.session_state.page == "홈":
         render_home(live, base_url)
