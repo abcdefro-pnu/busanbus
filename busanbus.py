@@ -1543,9 +1543,32 @@ def favorite_stop_targets() -> tuple[str, ...]:
     return tuple(stop_refresh_target(stop) for stop in st.session_state.fav_stops)
 
 
+USAGE_GUIDE = """
+**이렇게 사용하세요**
+- **검색**: 정류장 이름, ARS 번호, 버스 번호를 입력하세요. 오타가 있으면 "혹시 ○○를 검색하셨나요?"로 알려드립니다.
+- **즐겨찾기**: ☆를 누르면 홈에 저장되고, 🗑️로 삭제합니다. ≡ 버튼에서 보고 싶은 노선만 고를 수 있습니다.
+- **도착 정보**: 노선 아래 작은 글씨는 다음 정류장 방면(반대편 정류장은 ARS 번호로 구분)입니다. 새로고침 버튼 옆에 마지막 새로고침 시각이 표시됩니다.
+- **목록**: 정류장은 초성별, 노선은 유형별로 접고 펼 수 있습니다.
+- **노선 화면**: 버스 위치를 지도로 보여줍니다(초록색은 저상버스). 사이드바 '내 위치'를 누르면 내 위치 기준으로 볼 수 있습니다.
+
+**이런 원리로 동작해요**
+- 부산 BIMS 공공 API에서 실시간으로 가져오며, 같은 조회는 잠시 저장해 두어 빠르게 보여줍니다.
+- 즐겨찾기와 설정은 이 브라우저에만 저장됩니다. 다른 기기에서는 따로 설정해야 합니다.
+- 심야·새벽에는 운행 버스가 없어 지도 정보가 비어 있을 수 있습니다.
+"""
+
+
+def render_usage_guide() -> None:
+    st.info(USAGE_GUIDE, icon=":material/info:")
+
+
 def render_home(live: bool, base_url: str) -> None:
-    st.title("부산 버스정보시스템 (Busan BIMS)")
-    st.caption("공공데이터 오픈API 활용가이드 v2.0 기준 — 검색·즐겨찾기 홈 화면")
+    col_head, col_guide = st.columns([1.35, 1])
+    with col_head:
+        st.title("부산 버스정보시스템 (Busan BIMS)")
+        st.caption("공공데이터 오픈API 활용가이드 v2.0 기준 — 검색·즐겨찾기 홈 화면")
+    with col_guide:
+        render_usage_guide()
 
     st.subheader("즐겨찾기")
     render_refresh_button("도착 정보 새로고침", "home_refresh", favorite_stop_targets())
