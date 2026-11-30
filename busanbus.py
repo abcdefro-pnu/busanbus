@@ -690,23 +690,24 @@ def render_empty_state(title: str, *, large: bool = False) -> None:
     )
 
 
+ARRIVAL_GRID_STYLE = (
+    "display:grid;grid-template-columns:max-content max-content minmax(0,1fr);"
+    "column-gap:1.1rem;row-gap:0.35rem;align-items:baseline;padding:2px 0;"
+    "font-variant-numeric:tabular-nums;"
+)
+
+
 def render_arrival_lines(arrivals: list[Record]) -> None:
-    lines: list[str] = []
+    cells: list[str] = []
     for item in sorted(arrivals, key=lambda row: eta_sort_key(str(row.get("min1", "")))):
         parts = build_arrival_row(item)
-        spans: list[str] = []
-        for position, part in enumerate(parts):
-            separator = " |" if position < len(parts) - 1 else ""
-            weight = 700 if position == 0 else 400
-            spans.append(
-                f'<span style="white-space:nowrap;font-weight:{weight};">{html.escape(part)}{separator}</span>'
-            )
-        lines.append(
-            '<div style="display:flex;flex-wrap:wrap;column-gap:0.45rem;padding:3px 0;">'
-            + "".join(spans)
-            + "</div>"
-        )
-    st.markdown("".join(lines), unsafe_allow_html=True)
+        cells.append(f'<div style="font-weight:700;white-space:nowrap;">{html.escape(parts[0])}</div>')
+        if len(parts) == 2:
+            cells.append(f'<div style="grid-column:2 / -1;">{html.escape(parts[1])}</div>')
+            continue
+        cells.append(f'<div style="white-space:nowrap;">{html.escape(parts[1])}</div>')
+        cells.append(f'<div>{html.escape(parts[2])}</div>')
+    st.markdown(f'<div style="{ARRIVAL_GRID_STYLE}">{"".join(cells)}</div>', unsafe_allow_html=True)
 
 
 def render_stop_arrivals(stop: Record, live: bool, base_url: str) -> None:
