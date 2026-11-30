@@ -1,4 +1,5 @@
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import html
 import io
 import json
@@ -516,9 +517,18 @@ def fetch_stop_arrivals(bstopid: str, arsno: str, mode: str, live: bool, base_ur
     return SAMPLE_ARRIVALS_BY_STOP.get(str(bstopid), [])
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
-def fetch_stop_lines(bstopid: str, live: bool, base_url: str) -> list[str]:
-    if live and get_api_key():
+STOP_LINES_TTL_SECONDS = 3600
+STOP_LINES_FAILURE_SECONDS = 120
+STOP_LINES_MAX_WORKERS = 8
+
+
+@st.cache_resource(show_spinner=False)
+def stop_lines_store() -> dict[str, tuple[float, list[str], bool]]:
+    return {}
+
+
+def request_stop_lines(bstopid: str, live: bool, base_url: str, api_key: str) -> list[str]:
+    if live and api_key:
         rows: list[Record] = request_arrivals(bstopid, "", ARRIVAL_BY_STOP_ID, base_url)
     else:
         rows = SAMPLE_ARRIVALS_BY_STOP.get(str(bstopid), [])
@@ -527,11 +537,39 @@ def fetch_stop_lines(bstopid: str, live: bool, base_url: str) -> list[str]:
     return sorted(names, key=line_sort_key)
 
 
-def get_stop_lines(stop: Record, live: bool, base_url: str) -> list[str]:
-    try:
-        return fetch_stop_lines(str(stop["bstopid"]), live, base_url)
-    except Exception:
-        return []
+def get_stop_lines_map(stops: list[Record], live: bool, base_url: str) -> dict[str, list[str]]:
+    store = stop_lines_store()
+    now = time.time()
+    result: dict[str, list[str]] = {}
+    missing: list[str] = []
+    for stop in stops:
+        stop_id = str(stop["bstopid"])
+        key = f"{live}|{base_url}|{stop_id}"
+        entry = store.get(key)
+        if entry is not None:
+            ttl = STOP_LINES_TTL_SECONDS if entry[2] else STOP_LINES_FAILURE_SECONDS
+            if now - entry[0] < ttl:
+                result[stop_id] = entry[1]
+                continue
+        if stop_id not in missing:
+            missing.append(stop_id)
+    if missing:
+        api_key = get_api_key() if live else ""
+
+        def worker(stop_id: str) -> tuple[str, list[str], bool]:
+            try:
+                return stop_id, request_stop_lines(stop_id, live, base_url, api_key), True
+            except Exception:
+                return stop_id, [], False
+
+        with st.spinner("경유 노선을 불러오는 중입니다..."):
+            workers = max(1, min(STOP_LINES_MAX_WORKERS, len(missing)))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                fetched = list(pool.map(worker, missing))
+        for stop_id, lines, ok in fetched:
+            store[f"{live}|{base_url}|{stop_id}"] = (time.time(), lines, ok)
+            result[stop_id] = lines
+    return result
 
 
 @st.cache_data(ttl=20, show_spinner=False)
@@ -946,9 +984,10 @@ def render_stop_results(stops: list[Record], live: bool, base_url: str) -> None:
     if not stops:
         st.caption("정류장 검색 결과가 없습니다.")
         return
+    lines_by_stop = get_stop_lines_map(stops, live, base_url)
     for stop in stops:
         label = f"{stop['bstopnm']} [ARS {stop['arsno']}]"
-        lines = get_stop_lines(stop, live, base_url)
+        lines = lines_by_stop.get(str(stop["bstopid"]), [])
         if lines:
             label += f" ({', '.join(f'{line}번' for line in lines)})"
         col_open, col_star = st.columns([5, 1])
