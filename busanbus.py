@@ -662,6 +662,14 @@ def inject_css() -> None:
             border: 1.5px solid #ef4444 !important;
             color: #ef4444 !important;
         }
+        [class*="st-key-del_"] button,
+        [data-testid="stPopover"] button {
+            width: 100% !important;
+            height: 2.5rem !important;
+            min-height: 2.5rem !important;
+            padding: 0 !important;
+            box-sizing: border-box !important;
+        }
         [class*="st-key-del_"] button:hover {
             background: rgba(239, 68, 68, 0.12) !important;
             border-color: #ef4444 !important;
@@ -1040,6 +1048,7 @@ def render_favorite_stop_boxes(live: bool, base_url: str) -> None:
             col_delete.button(
                 "🗑️",
                 key=f"del_s_{stop['bstopid']}",
+                width="stretch",
                 help="즐겨찾기 해제",
                 on_click=toggle_favorite,
                 args=(*STOP_FAVORITE, stop),
