@@ -170,6 +170,10 @@ def init_state() -> None:
         "selected_route": SAMPLE_ROUTES[0],
         "fav_stops": [],
         "fav_routes": [],
+        "hidden_lines": {},
+        "hidden_loaded": False,
+        "hidden_dirty": False,
+        "hidden_save_count": 0,
         "refresh_times": {},
         "refresh_loaded": False,
         "refresh_dirty": False,
@@ -710,14 +714,64 @@ def render_arrival_lines(arrivals: list[Record]) -> None:
     st.markdown(f'<div style="{ARRIVAL_GRID_STYLE}">{"".join(cells)}</div>', unsafe_allow_html=True)
 
 
-def render_stop_arrivals(stop: Record, live: bool, base_url: str) -> None:
-    arrivals = fetch_stop_arrivals(
+def get_stop_arrivals(stop: Record, live: bool, base_url: str) -> list[Record]:
+    return fetch_stop_arrivals(
         str(stop["bstopid"]), str(stop["arsno"]), ARRIVAL_BY_STOP_ID, live, base_url, refresh_nonce(stop_refresh_target(stop))
     )
+
+
+def arrival_line_names(arrivals: list[Record]) -> list[str]:
+    names = {str(row.get("lineno", "")).strip() for row in arrivals}
+    names.discard("")
+    return sorted(names, key=line_sort_key)
+
+
+def render_stop_arrivals(stop: Record, live: bool, base_url: str, hidden: set[str] | None = None) -> None:
+    arrivals = get_stop_arrivals(stop, live, base_url)
+    if not arrivals:
+        st.caption("현재 도착 예정 버스 정보가 없습니다.")
+        return
+    if hidden:
+        arrivals = [row for row in arrivals if str(row.get("lineno", "")).strip() not in hidden]
     if arrivals:
         render_arrival_lines(arrivals)
+
+
+def hidden_lines_for(stop: Record) -> set[str]:
+    return set(st.session_state.hidden_lines.get(str(stop["bstopid"]), []))
+
+
+def set_line_visibility(bstopid: str, line: str, widget_key: str) -> None:
+    hidden = set(st.session_state.hidden_lines.get(bstopid, []))
+    if st.session_state[widget_key]:
+        hidden.discard(line)
     else:
-        st.caption("현재 도착 예정 버스 정보가 없습니다.")
+        hidden.add(line)
+    if hidden:
+        st.session_state.hidden_lines[bstopid] = sorted(hidden, key=line_sort_key)
+    else:
+        st.session_state.hidden_lines.pop(bstopid, None)
+    st.session_state.hidden_dirty = True
+
+
+def render_line_visibility_menu(stop: Record, live: bool, base_url: str) -> None:
+    bstopid = str(stop["bstopid"])
+    with st.popover(":material/menu:", help="표시할 노선 선택", width="stretch"):
+        st.markdown("**도착 정보를 표시할 노선**")
+        lines = arrival_line_names(get_stop_arrivals(stop, live, base_url))
+        if not lines:
+            st.caption("선택할 수 있는 노선이 없습니다.")
+            return
+        hidden = hidden_lines_for(stop)
+        for line in lines:
+            widget_key = f"vis_{bstopid}_{line}"
+            st.checkbox(
+                f"{line}번",
+                value=line not in hidden,
+                key=widget_key,
+                on_change=set_line_visibility,
+                args=(bstopid, line, widget_key),
+            )
 
 
 def render_base_url() -> None:
@@ -975,7 +1029,7 @@ def render_favorite_stop_boxes(live: bool, base_url: str) -> None:
         return
     for stop in list(stops):
         with st.container(border=True):
-            col_open, col_delete = st.columns([5, 1])
+            col_open, col_menu, col_delete = st.columns([5, 1, 1])
             col_open.button(
                 f"{stop['bstopnm']} ({stop['arsno']})",
                 key=f"fav_s_{stop['bstopid']}",
@@ -990,7 +1044,9 @@ def render_favorite_stop_boxes(live: bool, base_url: str) -> None:
                 on_click=toggle_favorite,
                 args=(*STOP_FAVORITE, stop),
             )
-            render_stop_arrivals(stop, live, base_url)
+            with col_menu:
+                render_line_visibility_menu(stop, live, base_url)
+            render_stop_arrivals(stop, live, base_url, hidden_lines_for(stop))
 
 
 def render_favorite_route_buttons() -> None:
@@ -1549,7 +1605,10 @@ PAGE_RENDERERS = {
 }
 
 
-def parse_stored_favorites(raw: Any) -> tuple[list[Record], list[Record]] | None:
+HIDDEN_LINES_STORAGE_KEY = "busanbus_hidden_lines_v1"
+
+
+def decode_stored_json(raw: Any) -> Any:
     data = raw
     for _ in range(3):
         if isinstance(data, (str, bytes)):
@@ -1557,6 +1616,11 @@ def parse_stored_favorites(raw: Any) -> tuple[list[Record], list[Record]] | None
                 data = json.loads(data)
             except ValueError:
                 return None
+    return data
+
+
+def parse_stored_favorites(raw: Any) -> tuple[list[Record], list[Record]] | None:
+    data = decode_stored_json(raw)
     if not isinstance(data, dict):
         return None
     stops = [item for item in data.get("stops", []) if isinstance(item, dict) and "bstopid" in item]
@@ -1565,13 +1629,7 @@ def parse_stored_favorites(raw: Any) -> tuple[list[Record], list[Record]] | None
 
 
 def parse_stored_refresh_times(raw: Any) -> dict[str, datetime] | None:
-    data = raw
-    for _ in range(3):
-        if isinstance(data, (str, bytes)):
-            try:
-                data = json.loads(data)
-            except ValueError:
-                return None
+    data = decode_stored_json(raw)
     if not isinstance(data, dict):
         return None
     times: dict[str, datetime] = {}
@@ -1586,54 +1644,90 @@ def parse_stored_refresh_times(raw: Any) -> dict[str, datetime] | None:
     return times
 
 
+def parse_stored_hidden_lines(raw: Any) -> dict[str, list[str]] | None:
+    data = decode_stored_json(raw)
+    if not isinstance(data, dict):
+        return None
+    return {
+        str(stop_id): [str(line) for line in lines]
+        for stop_id, lines in data.items()
+        if isinstance(lines, list) and lines
+    }
+
+
+def favorites_payload() -> str:
+    return json.dumps(
+        {"stops": st.session_state.fav_stops, "routes": st.session_state.fav_routes},
+        ensure_ascii=False,
+    )
+
+
+def refresh_payload() -> str:
+    newest = sorted(st.session_state.refresh_times.items(), key=lambda item: item[1], reverse=True)
+    return json.dumps(
+        {target: moment.isoformat() for target, moment in newest[:REFRESH_MAX_SAVED]},
+        ensure_ascii=False,
+    )
+
+
+def hidden_payload() -> str:
+    return json.dumps(st.session_state.hidden_lines, ensure_ascii=False)
+
+
+def apply_stored_favorites(raw: Any) -> bool:
+    parsed = parse_stored_favorites(raw)
+    if parsed is None:
+        return False
+    st.session_state.fav_stops, st.session_state.fav_routes = parsed
+    return True
+
+
+def apply_stored_refresh(raw: Any) -> bool:
+    parsed = parse_stored_refresh_times(raw)
+    if parsed is None:
+        return False
+    st.session_state.refresh_times = {**parsed, **st.session_state.refresh_times}
+    return True
+
+
+def apply_stored_hidden(raw: Any) -> bool:
+    parsed = parse_stored_hidden_lines(raw)
+    if parsed is None:
+        return False
+    st.session_state.hidden_lines = {**parsed, **st.session_state.hidden_lines}
+    for key in [name for name in st.session_state if str(name).startswith("vis_")]:
+        del st.session_state[key]
+    return True
+
+
+def sync_storage_item(storage: LocalStorage, name: str, storage_key: str, make_payload: Any, apply_stored: Any) -> bool:
+    state = st.session_state
+    if state[f"{name}_dirty"]:
+        state[f"{name}_save_count"] += 1
+        storage.setItem(storage_key, make_payload(), key=f"{name}_save_{state[f'{name}_save_count']}")
+        state[f"{name}_dirty"] = False
+        state[f"{name}_loaded"] = True
+        return False
+    if state[f"{name}_loaded"]:
+        return False
+    try:
+        stored = storage.getItem(storage_key)
+    except Exception:
+        return False
+    if stored is None:
+        return False
+    state[f"{name}_loaded"] = True
+    return bool(apply_stored(stored))
+
+
 def sync_browser_storage() -> None:
     storage = LocalStorage()
-    reload_needed = False
-
-    if st.session_state.fav_dirty:
-        payload = json.dumps(
-            {"stops": st.session_state.fav_stops, "routes": st.session_state.fav_routes},
-            ensure_ascii=False,
-        )
-        st.session_state.fav_save_count += 1
-        storage.setItem(FAVORITES_STORAGE_KEY, payload, key=f"fav_save_{st.session_state.fav_save_count}")
-        st.session_state.fav_dirty = False
-        st.session_state.fav_loaded = True
-    elif not st.session_state.fav_loaded:
-        try:
-            stored = storage.getItem(FAVORITES_STORAGE_KEY)
-        except Exception:
-            stored = None
-        if stored is not None:
-            parsed = parse_stored_favorites(stored)
-            st.session_state.fav_loaded = True
-            if parsed is not None:
-                st.session_state.fav_stops, st.session_state.fav_routes = parsed
-                reload_needed = True
-
-    if st.session_state.refresh_dirty:
-        newest = sorted(st.session_state.refresh_times.items(), key=lambda item: item[1], reverse=True)
-        payload = json.dumps(
-            {target: moment.isoformat() for target, moment in newest[:REFRESH_MAX_SAVED]},
-            ensure_ascii=False,
-        )
-        st.session_state.refresh_save_count += 1
-        storage.setItem(REFRESH_STORAGE_KEY, payload, key=f"refresh_save_{st.session_state.refresh_save_count}")
-        st.session_state.refresh_dirty = False
-        st.session_state.refresh_loaded = True
-    elif not st.session_state.refresh_loaded:
-        try:
-            stored = storage.getItem(REFRESH_STORAGE_KEY)
-        except Exception:
-            stored = None
-        if stored is not None:
-            parsed_times = parse_stored_refresh_times(stored)
-            st.session_state.refresh_loaded = True
-            if parsed_times is not None:
-                st.session_state.refresh_times = {**parsed_times, **st.session_state.refresh_times}
-                reload_needed = True
-
-    if reload_needed:
+    changed = [
+        sync_storage_item(storage, "fav", FAVORITES_STORAGE_KEY, favorites_payload, apply_stored_favorites),
+        sync_storage_item(storage, "refresh", REFRESH_STORAGE_KEY, refresh_payload, apply_stored_refresh),
+        sync_storage_item(storage, "hidden", HIDDEN_LINES_STORAGE_KEY, hidden_payload, apply_stored_hidden),
+    ]
+    if any(changed):
         st.rerun()
 
 
