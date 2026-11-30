@@ -399,6 +399,12 @@ def get_api_key() -> str:
 
 
 def call_bims_xml(operation: str, params: Record, base_url: str = DEFAULT_BASE_URL) -> list[dict[str, str]]:
+    return call_bims_page(operation, params, base_url)[0]
+
+
+def call_bims_page(
+    operation: str, params: Record, base_url: str = DEFAULT_BASE_URL
+) -> tuple[list[dict[str, str]], int | None]:
     api_key = get_api_key()
     if not api_key:
         raise RuntimeError('st.secrets["busankey"] 인증키가 설정되지 않았습니다.')
@@ -432,7 +438,8 @@ def call_bims_xml(operation: str, params: Record, base_url: str = DEFAULT_BASE_U
         entry = {child.tag.lower(): (child.text or "").strip() for child in item}
         if entry:
             rows.append(entry)
-    return rows
+    total_text = (root.findtext(".//totalCount") or "").strip()
+    return rows, int(total_text) if total_text.isdigit() else None
 
 
 def request_arrivals(bstopid: str, arsno: str, mode: str, base_url: str) -> list[dict[str, str]]:
@@ -528,20 +535,59 @@ def parse_stop_row(row: dict[str, str]) -> Record:
     }
 
 
-def collect_all_stops(base_url: str, page_size: int) -> list[Record]:
+STOP_INDEX_MAX_WORKERS = 6
+
+
+def fetch_stop_page(base_url: str, page: int, page_size: int) -> tuple[list[dict[str, str]], int | None]:
+    last_error: Exception | None = None
+    for _ in range(2):
+        try:
+            return call_bims_page("busStopList", {"pageNo": page, "numOfRows": page_size}, base_url)
+        except Exception as exc:
+            last_error = exc
+            if is_guard_error(exc):
+                break
+    raise last_error if last_error else RuntimeError("정류소 목록을 불러오지 못했습니다.")
+
+
+def index_stop_rows(pages: list[list[dict[str, str]]]) -> dict[str, Record]:
     stops: dict[str, Record] = {}
+    for rows in pages:
+        for row in rows:
+            stop_id = row.get("bstopid")
+            if stop_id and stop_id not in stops:
+                stops[stop_id] = parse_stop_row(row)
+    return stops
+
+
+def collect_stops_sequentially(base_url: str, page_size: int) -> dict[str, Record]:
+    pages: list[list[dict[str, str]]] = []
     for page in range(1, STOP_INDEX_MAX_PAGES + 1):
         try:
-            rows = call_bims_xml("busStopList", {"pageNo": page, "numOfRows": page_size}, base_url)
+            rows, _ = fetch_stop_page(base_url, page, page_size)
         except Exception:
             if page == 1:
                 raise
             break
-        fresh = [row for row in rows if row.get("bstopid") and row["bstopid"] not in stops]
-        if not fresh:
+        if not rows:
             break
-        for row in fresh:
-            stops[row["bstopid"]] = parse_stop_row(row)
+        pages.append(rows)
+    return index_stop_rows(pages)
+
+
+def collect_all_stops(base_url: str, page_size: int) -> list[Record]:
+    first_rows, total = fetch_stop_page(base_url, 1, page_size)
+    if total is None:
+        return list(collect_stops_sequentially(base_url, page_size).values())
+    pages: list[list[dict[str, str]]] = [first_rows]
+    remaining = list(range(2, min(STOP_INDEX_MAX_PAGES, math.ceil(total / page_size)) + 1))
+    if remaining:
+        workers = max(1, min(STOP_INDEX_MAX_WORKERS, len(remaining)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            pages.extend(rows for rows, _ in pool.map(lambda page: fetch_stop_page(base_url, page, page_size), remaining))
+    stops = index_stop_rows(pages)
+    if len(stops) < total * 0.98:
+        stops = collect_stops_sequentially(base_url, page_size)
     return list(stops.values())
 
 
@@ -551,6 +597,8 @@ def load_all_stops(base_url: str) -> list[Record]:
         try:
             return collect_all_stops(base_url, page_size)
         except Exception as exc:
+            if is_guard_error(exc):
+                raise
             last_error = exc
     raise last_error if last_error else RuntimeError("정류소 목록을 불러오지 못했습니다.")
 
