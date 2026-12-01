@@ -31,8 +31,9 @@ DEFAULT_BASE_URL = "https://apis.data.go.kr/6260000/BusanBIMS"
 PAGE_HOME = "홈"
 PAGE_STOP = "정류장"
 PAGE_ROUTE = "노선"
-PAGE_FAVORITES = "즐겨찾기 정류장"
-PAGES = [PAGE_HOME, PAGE_STOP, PAGE_ROUTE, PAGE_FAVORITES]
+PAGES = [PAGE_HOME, PAGE_STOP, PAGE_ROUTE]
+STOP_QUERY_KEY = "stop_query"
+ROUTE_QUERY_KEY = "route_query"
 
 ARRIVAL_BY_STOP_ID = "정류장 ID"
 ARRIVAL_BY_ARS = "ARS 번호"
@@ -186,6 +187,8 @@ def init_state() -> None:
         "refresh_loaded": False,
         "refresh_dirty": False,
         "refresh_save_count": 0,
+        "route_group_toggled": set(),
+        "route_group_limits": {},
         "stop_group_toggled": set(),
         "stop_group_limits": {},
         "fav_loaded": False,
@@ -492,8 +495,8 @@ def suggest_route_query(query: str) -> str | None:
     return None
 
 
-def apply_search_suggestion(text: str) -> None:
-    st.session_state.home_query = text
+def apply_search_suggestion(text: str, query_key: str) -> None:
+    st.session_state[query_key] = text
 
 
 STOP_INDEX_PAGE_SIZES = (1000, 100)
@@ -1010,31 +1013,6 @@ def inject_css() -> None:
         .st-key-guide_box {
             background: rgba(28, 131, 225, 0.1) !important;
             border-color: rgba(28, 131, 225, 0.25) !important;
-        }
-        [class*="st-key-favpage_"] {
-            max-width: 48rem;
-            margin-left: auto !important;
-            margin-right: auto !important;
-        }
-        [class*="st-key-favpage_"] [data-testid="stHorizontalBlock"] {
-            flex-wrap: nowrap !important;
-            align-items: center !important;
-            gap: 1.5rem !important;
-        }
-        [class*="st-key-favpage_"] [data-testid="stColumn"]:first-child {
-            flex: 1 1 0 !important;
-            min-width: 0 !important;
-        }
-        [class*="st-key-favpage_"] [data-testid="stColumn"]:nth-child(2),
-        [class*="st-key-favpage_"] [data-testid="stColumn"]:nth-child(4) {
-            flex: 0 0 2.5rem !important;
-            width: 2.5rem !important;
-            min-width: 2.5rem !important;
-        }
-        [class*="st-key-favpage_"] [data-testid="stColumn"]:nth-child(3) {
-            flex: 0 0 auto !important;
-            width: auto !important;
-            min-width: 0 !important;
         }
         [class*="st-key-favrow_"] [data-testid="stHorizontalBlock"] {
             flex-wrap: nowrap !important;
@@ -1656,44 +1634,71 @@ def render_route_item(route: Record) -> None:
     )
 
 
-def render_route_results(routes: list[Record]) -> None:
+ROUTE_GROUP_PAGE_SIZE = 100
+
+
+def toggle_route_group(token: str) -> None:
+    toggled: set[str] = st.session_state.route_group_toggled
+    toggled.symmetric_difference_update({token})
+
+
+def show_more_routes(token: str) -> None:
+    limits: dict[str, int] = st.session_state.route_group_limits
+    limits[token] = limits.get(token, ROUTE_GROUP_PAGE_SIZE) + ROUTE_GROUP_PAGE_SIZE
+
+
+def render_route_results(routes: list[Record], query: str) -> None:
     st.subheader("노선 검색", anchor=False)
     if not routes:
         st.caption("노선 검색 결과가 없습니다.")
         return
     st.caption(f"총 {len(routes):,}개의 노선 (유형별)")
-    expand_all = len(routes) <= ROUTE_GROUP_AUTO_EXPAND_LIMIT
+    default_open = len(routes) <= ROUTE_GROUP_AUTO_EXPAND_LIMIT
     for name, group in group_routes_by_type(routes):
-        with st.expander(f"{name} ({len(group)}건)", expanded=expand_all):
-            for route in group:
-                render_route_item(route)
+        token = f"{query.strip()}|{name}"
+        is_open = default_open != (token in st.session_state.route_group_toggled)
+        st.button(
+            f"{'▼' if is_open else '▶'} {name} ({len(group):,}건)",
+            key=f"route_group_{token}",
+            width="stretch",
+            on_click=toggle_route_group,
+            args=(token,),
+        )
+        if not is_open:
+            continue
+        limit = st.session_state.route_group_limits.get(token, ROUTE_GROUP_PAGE_SIZE)
+        ordered = sorted(group, key=lambda route: line_sort_key(str(route.get("buslinenum", ""))))
+        for route in ordered[:limit]:
+            render_route_item(route)
+        if len(ordered) > limit:
+            st.button(
+                f"더 보기 ({limit:,}/{len(ordered):,})",
+                key=f"route_more_{token}",
+                on_click=show_more_routes,
+                args=(token,),
+            )
 
 
-def render_search_suggestions(
-    query: str,
-    stops: list[Record],
-    routes: list[Record],
-    live: bool,
-    base_url: str,
-) -> None:
+def render_route_suggestions(query: str) -> None:
     route_suggestion = suggest_route_query(query)
     if route_suggestion:
         st.button(
             f"혹시 {route_suggestion}번 버스를 검색하셨나요?",
             key="suggest_route",
             on_click=apply_search_suggestion,
-            args=(f"{route_suggestion}번",),
+            args=(f"{route_suggestion}번", ROUTE_QUERY_KEY),
         )
-        return
 
-    if stops or routes or not query.strip():
+
+def render_stop_suggestions(query: str, stops: list[Record], live: bool, base_url: str) -> None:
+    if stops or not query.strip():
         return
     for position, name in enumerate(suggest_stop_names(query, live, base_url)):
         st.button(
             f"혹시 {name} 정류장을 검색하셨나요?",
             key=f"suggest_stop_{position}",
             on_click=apply_search_suggestion,
-            args=(name,),
+            args=(name, STOP_QUERY_KEY),
         )
 
 
@@ -1794,7 +1799,8 @@ def session_throttle_seconds() -> int:
 
 GUIDE_COLLAPSE_TOKEN = "__guide__"
 USAGE_GUIDE_BODY = """
-- **검색**: 정류장 이름, ARS 번호, 버스 번호를 입력하세요. 오타가 있으면 "혹시 ○○를 검색하셨나요?"로 알려드립니다.
+- **홈**: 즐겨찾기한 정류장과 노선만 모아 보여줍니다. 정류장별 실시간 도착 정보를 바로 확인하세요.
+- **검색**: '정류장' 화면에서 정류장 이름이나 ARS 번호를, '노선' 화면에서 버스 번호를 찾습니다. 찾은 뒤에도 같은 화면에서 계속 다른 정류장·노선을 찾을 수 있습니다. 오타가 있으면 "혹시 ○○를 검색하셨나요?"로 알려드립니다.
 - **즐겨찾기**: ☆를 누르면 홈에 저장되고, 🗑️로 삭제합니다. ≡ 버튼에서 보고 싶은 노선만 고를 수 있습니다.
 - **도착 정보**: 노선 아래 작은 글씨는 다음 정류장 방면(반대편 정류장은 ARS 번호로 구분)입니다. 새로고침 버튼 옆에 마지막 새로고침 시각이 표시됩니다.
 - **목록**: 정류장은 초성별, 노선은 유형별로 접고 펼 수 있습니다.
@@ -1828,7 +1834,7 @@ def render_home(live: bool, base_url: str) -> None:
     col_head, col_guide = st.columns([1.35, 1])
     with col_head:
         st.title("부산 버스정보시스템 (Busan BIMS)", anchor=False)
-        st.caption("공공데이터 오픈API 활용가이드 v2.0 기준 — 검색·즐겨찾기 홈 화면")
+        st.caption("공공데이터 오픈API 활용가이드 v2.0 기준 — 즐겨찾기 홈 화면")
         render_api_status_notice()
     with col_guide:
         render_usage_guide()
@@ -1843,68 +1849,11 @@ def render_home(live: bool, base_url: str) -> None:
         st.markdown("**즐겨찾기 노선**")
         render_favorite_route_buttons()
 
-    st.divider()
-    query = st.text_input(
-        "정류장명, ARS 번호, 또는 버스번호 검색",
-        key="home_query",
-        placeholder="예: 부산시청, 13708, 179, 1010",
-    )
-    stops = search_stops(query, live, base_url)
-    routes = fetch_routes(normalize_route_query(query), live, base_url)
-    render_search_suggestions(query, stops, routes, live, base_url)
-
-    col_stop_results, col_route_results = st.columns(2)
-    with col_stop_results:
-        render_stop_results(stops, live, base_url, query)
-    with col_route_results:
-        render_route_results(routes)
-
 
 def toggle_favorite_collapse(bstopid: str) -> None:
     collapsed: set[str] = st.session_state.fav_collapsed
     collapsed.symmetric_difference_update({bstopid})
     st.session_state.collapsed_dirty = True
-
-
-def render_favorites(live: bool, base_url: str) -> None:
-    st.title("즐겨찾기 정류장", anchor=False)
-    stops: list[Record] = st.session_state.fav_stops
-    if not stops:
-        render_empty_state("즐겨찾기한 정류장이 없습니다.", large=True)
-        return
-
-    render_refresh_button("도착 정보 새로고침", "favorites_refresh", favorite_stop_targets())
-    for stop in list(stops):
-        bstopid = str(stop["bstopid"])
-        is_collapsed = bstopid in st.session_state.fav_collapsed
-        with st.container(border=True):
-            with st.container(key=f"favpage_{bstopid}"):
-                col_title, col_toggle, col_detail, col_delete = st.columns(4)
-                with col_title:
-                    st.subheader(stop["bstopnm"], anchor=False)
-                    st.caption(f"ARS 번호: {stop['arsno']}")
-                col_toggle.button(
-                    ":material/keyboard_arrow_up:" if is_collapsed else ":material/keyboard_arrow_down:",
-                    key=f"fp_toggle_{bstopid}",
-                    help="도착 정보 펼치기" if is_collapsed else "도착 정보 접기",
-                    on_click=toggle_favorite_collapse,
-                    args=(bstopid,),
-                )
-                col_detail.button(
-                    "상세 보기",
-                    key=f"fav_page_open_{bstopid}",
-                    on_click=go_stop,
-                    args=(stop,),
-                )
-                col_delete.button(
-                    "🗑️",
-                    key=f"del_fp_{bstopid}",
-                    help="즐겨찾기 해제",
-                    on_click=toggle_favorite,
-                    args=(*STOP_FAVORITE, stop),
-                )
-                if not is_collapsed:
-                    render_stop_arrivals(stop, live, base_url)
 
 
 def render_stop_card(item: Record, stop: Record, index: int, direction: str = "") -> None:
@@ -1945,6 +1894,21 @@ def render_stop_card(item: Record, stop: Record, index: int, direction: str = ""
 
 
 def render_stop(live: bool, base_url: str) -> None:
+    col_search, col_detail = st.columns([1, 1.8])
+    with col_search:
+        query = st.text_input(
+            "정류장 이름 또는 ARS 번호 검색",
+            key=STOP_QUERY_KEY,
+            placeholder="예: 부산시청, 13708",
+        )
+        stops = search_stops(query, live, base_url)
+        render_stop_suggestions(query, stops, live, base_url)
+        render_stop_results(stops, live, base_url, query)
+    with col_detail:
+        render_stop_detail(live, base_url)
+
+
+def render_stop_detail(live: bool, base_url: str) -> None:
     stop = st.session_state.selected_stop
     col_title, col_favorite = st.columns([5, 1])
     with col_title:
@@ -1986,6 +1950,7 @@ def render_route_tables(df_all: pd.DataFrame, df_buses: pd.DataFrame) -> None:
     col_buses, col_stations = st.columns(2)
     with col_buses:
         st.subheader(f"현재 운행 중 버스 ({len(df_buses)}대)", anchor=False)
+        st.caption("정류장 순서: 이 노선의 정류장 목록에서 버스가 있는 정류장의 번호입니다.")
         if df_buses.empty:
             st.caption("현재 좌표가 잡힌 운행 차량이 없습니다.")
         else:
@@ -1994,7 +1959,7 @@ def render_route_tables(df_all: pd.DataFrame, df_buses: pd.DataFrame) -> None:
                     columns={
                         "carno": "차량번호",
                         "bstopnm": "위치 정류장",
-                        "bstopidx": "순번",
+                        "bstopidx": "정류장 순서",
                         "heading_deg": "진행방위",
                         "gpsym": "GPS시간",
                         "lowplate_ox": "저상",
@@ -2012,7 +1977,7 @@ def render_route_tables(df_all: pd.DataFrame, df_buses: pd.DataFrame) -> None:
         st.dataframe(
             stations.drop(columns=["rpoint"]).rename(
                 columns={
-                    "bstopidx": "순번",
+                    "bstopidx": "정류장 순서",
                     "bstopnm": "정류소명",
                     "arsno": "ARS",
                     "nodekn": "노드구분",
@@ -2024,6 +1989,21 @@ def render_route_tables(df_all: pd.DataFrame, df_buses: pd.DataFrame) -> None:
 
 
 def render_route(live: bool, base_url: str) -> None:
+    col_search, col_detail = st.columns([1, 2])
+    with col_search:
+        query = st.text_input(
+            "버스 번호 검색",
+            key=ROUTE_QUERY_KEY,
+            placeholder="예: 179, 100번, 1010",
+        )
+        routes = fetch_routes(normalize_route_query(query), live, base_url)
+        render_route_suggestions(query)
+        render_route_results(routes, query)
+    with col_detail:
+        render_route_detail(live, base_url)
+
+
+def render_route_detail(live: bool, base_url: str) -> None:
     route = st.session_state.selected_route
     col_title, col_favorite = st.columns([5, 1])
     with col_title:
@@ -2131,7 +2111,6 @@ PAGE_RENDERERS = {
     PAGE_HOME: render_home,
     PAGE_STOP: render_stop,
     PAGE_ROUTE: render_route,
-    PAGE_FAVORITES: render_favorites,
 }
 
 
