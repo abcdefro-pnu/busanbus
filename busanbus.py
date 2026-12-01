@@ -1971,6 +1971,7 @@ def render_route_tables(df_all: pd.DataFrame, df_buses: pd.DataFrame) -> None:
 
     with col_stations:
         st.subheader(f"노선 정류소 목록 ({len(df_all)}개)", anchor=False)
+        st.caption("회차점인 정류장은 이름 옆에 (회차점)으로 표시됩니다.")
         stations = df_all[["bstopidx", "bstopnm", "arsno", "nodekn", "rpoint"]].copy()
         is_turning_point = stations["rpoint"].map(lambda value: str(value).strip() == "1")
         stations.loc[is_turning_point, "bstopnm"] = stations.loc[is_turning_point, "bstopnm"] + " (회차점)"
